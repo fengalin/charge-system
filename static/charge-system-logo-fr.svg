@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   viewBox="0 0 720 190"
+   role="img"
+   aria-label="Charge Système — Votre borne de recharge, et tout ce qui gravite autour !"
+   version="1.1"
+   id="svg3"
+   sodipodi:docname="charge-system-logo-fr.svg"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <defs
+     id="defs3" />
+  <sodipodi:namedview
+     id="namedview3"
+     pagecolor="#ffffff"
+     bordercolor="#111111"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="1"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="2.5180556"
+     inkscape:cx="360"
+     inkscape:cy="94.914506"
+     inkscape:window-width="1920"
+     inkscape:window-height="1163"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg3" />
+  <!-- mark: "Votre borne de recharge, et tout ce qui gravite autour" -->
+  <g
+     transform="translate(52 22) scale(0.95)"
+     id="g2">
+    <ellipse
+       cx="60"
+       cy="60"
+       rx="52"
+       ry="20"
+       transform="rotate(-24 60 60)"
+       fill="none"
+       stroke="#8b98a5"
+       stroke-width="2.5"
+       opacity="0.55"
+       id="ellipse1" />
+    <circle
+       cx="103"
+       cy="35"
+       r="4.5"
+       fill="#5aa9e6"
+       id="circle1" />
+    <rect
+       x="43"
+       y="24"
+       width="34"
+       height="52"
+       rx="8"
+       fill="#2c313a"
+       id="rect1" />
+    <path
+       d="M63.5 31 L52 49 h7 L55.5 66 L70 45 h-8 l7.5 -14 z"
+       fill="#e6b45a"
+       id="path1" />
+    <path
+       d="M60 76 C60 88 74 84 74 96"
+       fill="none"
+       stroke="#2c313a"
+       stroke-width="6"
+       stroke-linecap="round"
+       id="path2" />
+    <rect
+       x="36"
+       y="96"
+       width="28"
+       height="6"
+       rx="3"
+       fill="#2c313a"
+       id="rect2" />
+    <circle
+       cx="38"
+       cy="106"
+       r="3.5"
+       fill="#4cc38a"
+       id="circle2" />
+  </g>
+  <!-- wordmark -->
+  <text
+     x="200"
+     y="88"
+     font-family="system-ui, -apple-system, 'Segoe UI', sans-serif"
+     font-size="46"
+     font-weight="700"
+     fill="#e8ecf1"
+     id="text2">Charge Système</text>
+  <!-- tagline -->
+  <text
+     x="202"
+     y="124"
+     font-family="system-ui, '-apple-system', 'Segoe UI', sans-serif"
+     font-size="19px"
+     fill="#8b98a5"
+     font-style="italic"
+     id="text3">Votre borne de recharge, et tout ce qui gravite autour</text>
+</svg>
