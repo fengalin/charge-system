@@ -125,11 +125,7 @@ pub(crate) fn on_charging_plan(applied: AppliedChargingPlan) {
         let Some(ref mut srv) = s.server else {
             return false; // snapshot not in yet (below)
         };
-        let target = applied.plan.target_soc();
         srv.charging_plan = applied;
-        // The plan's target SoC *is* the EVSE's BMS target: mirror it (plans
-        // without a charging target clear any stale value).
-        srv.bms.target_soc = target;
         true
     });
     if !known {
