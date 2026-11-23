@@ -24,6 +24,7 @@ pub enum ChargingScheduleError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChargingSchedule {
     pub id: i32,
+    pub tid: Option<i32>,
     pub set_time: DateTime<Utc>,
     pub plan: ChargingPlan,
     pub state: ChargingScheduleState,
@@ -41,6 +42,10 @@ impl ChargingSchedule {
             state: ChargingScheduleState::Active,
             ..Default::default()
         }
+    }
+
+    pub fn set_tid(&mut self, tid: i32) {
+        self.tid = Some(tid);
     }
 
     /// Compute the OCPP charging schedule for `plan` from the BMS (the energy to
@@ -210,6 +215,7 @@ impl Default for ChargingSchedule {
     fn default() -> Self {
         ChargingSchedule {
             id: 0,
+            tid: None,
             set_time: Utc::now(),
             plan: Default::default(),
             state: ChargingScheduleState::Active,
@@ -288,6 +294,7 @@ impl SetChargingProfile {
         );
         SetChargingProfileBuilder {
             start_schedule: schedule.set_time,
+            tid: schedule.tid,
             periods: schedule.periods,
         }
     }
@@ -296,6 +303,7 @@ impl SetChargingProfile {
 #[derive(Debug)]
 pub struct SetChargingProfileBuilder {
     start_schedule: DateTime<Utc>,
+    tid: Option<i32>,
     periods: Vec<ChargingPeriod>,
 }
 
@@ -419,10 +427,10 @@ impl SetChargingProfileBuilder {
 
     pub fn build(self) -> call::SetChargingProfile {
         call::SetChargingProfile {
-            connector_id: 0,
+            connector_id: 0, // FIXME try with 1
             cs_charging_profiles: ocpp_v16::ChargingProfile {
                 charging_profile_id: 0, // FIXME keep track of this
-                transaction_id: None,
+                transaction_id: self.tid,
                 stack_level: 0, // highest gets highest priority
                 charging_profile_purpose: ChargingProfilePurposeType::ChargePointMaxProfile,
                 // FIXME unsure whether this is considered by the charging point

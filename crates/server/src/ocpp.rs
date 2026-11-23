@@ -105,29 +105,6 @@ impl OcppInterface {
 
         match call.payload {
             Action::StatusNotification(status) => {
-                use chrono::{Datelike, Timelike, Utc, Weekday};
-
-                let action_ts = status.timestamp.map_or_else(Utc::now, |ts| ts.inner());
-                if matches!(status.status, ChargePointStatus::Charging)
-                    && action_ts.weekday() == Weekday::Mon
-                    && action_ts.hour() == 0
-                    && action_ts.minute() == 0
-                {
-                    // The charging point I use clears the charging profile
-                    // on Monday 0:00 UTC (it seems to set a charging profile at some
-                    // later point, but that's still unclear when nor what profile).
-                    // If the EV is connected, charging starts regardless of any user
-                    // defined charging plan & SoC is only capted if specified.
-                    // As a workaround, push current charging schedule now
-                    warn!(
-                        "alleged charging schedule removal by charging point: \
-                            reapplying charging schedule"
-                    );
-                    evse.refresh_charging_schedule();
-                }
-
-                // FIXME this is test for now to see if that improves CP stability
-                // wrt to sampled meter value & DPM notifications
                 // wait for connector 1 status before sending anything
                 if !self.can_send_actions {
                     self.can_send_actions = status.connector_id > 0;
