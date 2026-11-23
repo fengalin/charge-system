@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use ocpp_rs::v16::{call, enums::*};
 use tokio::sync::broadcast;
 use tracing::*;
@@ -428,10 +428,20 @@ impl Evse {
         //   permanent 0 W charging plan is applied.
         // * TODO check what happens after a reboot due to
         //   main power interuption.
-        let tid = self.get_next_transaction_id();
+        let tid = Self::get_transaction_id();
         self.start_session(start.timestamp.inner(), tid, start.meter_start);
 
         tid
+    }
+
+    fn get_transaction_id() -> i32 {
+        (Utc::now()
+            - NaiveDate::from_ymd_opt(2026, 01, 01)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc())
+        .num_seconds() as _
     }
 
     pub fn start_session(&mut self, ts: DateTime<Utc>, tid: i32, energy: u64) {
@@ -728,11 +738,6 @@ impl Evse {
         if self.last_known_tid < transaction_id {
             self.last_known_tid = transaction_id;
         }
-    }
-
-    fn get_next_transaction_id(&mut self) -> i32 {
-        self.last_known_tid += 1;
-        self.last_known_tid
     }
 
     pub fn pop_command(&mut self) -> Option<CommandToChargingPoint> {

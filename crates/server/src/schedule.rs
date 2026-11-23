@@ -7,7 +7,7 @@ use charge_system_common_model::{
         RemainingDurationEnergy,
     },
 };
-use chrono::{DateTime, Local, TimeDelta, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use ocpp_rs::v16::{call, data_types as ocpp_v16, enums::*};
 use tracing::{debug, info, warn};
 
@@ -426,10 +426,18 @@ impl SetChargingProfileBuilder {
     }
 
     pub fn build(self) -> call::SetChargingProfile {
+        let charging_profile_id = (Utc::now()
+            - NaiveDate::from_ymd_opt(2026, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc())
+        .num_seconds() as _;
+
         call::SetChargingProfile {
             connector_id: 0, // FIXME try with 1
             cs_charging_profiles: ocpp_v16::ChargingProfile {
-                charging_profile_id: 0, // FIXME keep track of this
+                charging_profile_id, // FIXME keep track of this
                 transaction_id: self.tid,
                 stack_level: 0, // highest gets highest priority
                 charging_profile_purpose: ChargingProfilePurposeType::ChargePointMaxProfile,
