@@ -104,7 +104,6 @@ impl Evse {
         info!(bms = %this.bms, "BMS");
 
         this.notify_charging_plan(this.charging_schedule.get_applied_plan());
-        this.broadcast_bms_update(Utc::now());
 
         this
     }
@@ -696,20 +695,17 @@ impl Evse {
     }
 
     fn notif_session_progress(&self, ts: DateTime<Utc>) {
-        let Some(ref cs) = self.charging_session else {
-            return;
-        };
-        if cs.is_complete() {
-            return;
+        if let Some(ref cs) = self.charging_session
+            && !cs.is_complete()
+        {
+            info!(
+                %cs,
+                ts = %ts.with_timezone(&Local),
+                remain_sched = %self.charging_schedule.remaining(ts, &self.bms).map_or(String::from('—'), |rem| rem.to_string()),
+                soc_target = %self.bms.target_soc_str(),
+                "## session",
+            );
         }
-
-        info!(
-            %cs,
-            ts = %ts.with_timezone(&Local),
-            remain_sched = %self.charging_schedule.remaining(ts, &self.bms).map_or(String::from('—'), |rem| rem.to_string()),
-            soc_target = %self.bms.target_soc_str(),
-            "## session",
-        );
 
         self.broadcast_bms_update(ts);
     }
