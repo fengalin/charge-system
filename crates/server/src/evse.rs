@@ -176,6 +176,11 @@ impl Evse {
                 .push_back(CommandToChargingPoint::ClearChargingProfile);
         } else {
             info!(plan = %self.charging_schedule.plan.kind(), "applying plan");
+            if let Some(ref cs) = self.charging_session
+                && !cs.is_complete()
+            {
+                self.charging_schedule.set_tid(cs.transaction_id());
+            }
             self.command_queue
                 .push_back(CommandToChargingPoint::SetChargingSchedule(
                     self.charging_schedule.clone(),
@@ -295,24 +300,8 @@ impl Evse {
                                 ),
                             );
                             self.charging_session = None;
-                        } else {
-                            if self.saw_finishing {
-                                // The session just finished (Finishing ->
-                                // Available): the CP forgets its charging
-                                // profile on EV disconnect, and we don't want
-                                // it to start a new unmanaged session on the
-                                // next plug-in — apply the default plan
-                                // (Blocking) regardless of the plan in effect.
-                                info!(
-                                    "## applying the default (blocking) plan \
-                                    after Finishing -> Available"
-                                );
-                                self.set_charging_plan(ChargingPlan::Blocking);
-                                self.bms.reset();
-                            } else {
-                                // might have reconnected re-apply last known plan
-                                self.commit_charging_schedule();
-                            }
+                        } else if self.saw_finishing {
+                            self.bms.reset();
                         }
                         self.notif_state(status_ts, notification::ChargeStatus::Available);
                     }
@@ -356,6 +345,14 @@ impl Evse {
                             // with the transaction id before getting this
                             // StatusNotification
                             cs.set_state(&status.status);
+
+                            if matches!(status.status, ChargePointStatus::Charging) {
+                                // * ensure periods are set as expected
+                                // * add transaction id FIXME remove if not needed
+                                // * prevent unwanted charging on Mon 0:00 UTC
+                                self.refresh_charging_schedule();
+                            }
+
                             self.notif_session_progress(status_ts);
                             self.notif_state(
                                 status_ts,
