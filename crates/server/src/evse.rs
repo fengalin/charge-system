@@ -302,6 +302,7 @@ impl Evse {
                             self.charging_session = None;
                         } else if self.saw_finishing {
                             self.bms.reset();
+                            self.saw_finishing = false;
                         }
                         self.notif_state(status_ts, notification::ChargeStatus::Available);
                     }
@@ -332,6 +333,10 @@ impl Evse {
                             self.notif_session_progress(status_ts);
                         }
                         self.notif_state(status_ts, notification::ChargeStatus::Finishing);
+
+                        // Remember Finishing: it is the trigger for applying the
+                        // default plan on the following Available.
+                        self.saw_finishing = true;
                     }
                     ChargePointStatus::Preparing
                     | ChargePointStatus::Charging
@@ -386,10 +391,6 @@ impl Evse {
                         self.notif_state(status_ts, notification::ChargeStatus::Error);
                     }
                 }
-
-                // Remember Finishing: it is the trigger for applying the
-                // default plan on the following Available.
-                self.saw_finishing = matches!(status.status, ChargePointStatus::Finishing);
             }
         }
     }
