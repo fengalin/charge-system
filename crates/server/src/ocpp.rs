@@ -1,6 +1,7 @@
 use anyhow::Context;
 use charge_system_common_model::notification::{ChargeSystemConnectionState, Notification};
 use charge_system_common_model::{meter_value::MeterValueSelection, plan_model::ChargingPlan};
+use chrono::Utc;
 use log::*;
 use ocpp_rs::{
     datetime::DateTimeWrapper,
@@ -29,7 +30,6 @@ const HEARTBEAT_INTERVAL_S: u32 = 3600;
 pub struct OcppInterface {
     notif_tx: broadcast::Sender<Notification>,
     can_send_actions: bool,
-    send_action_id: usize,
     pending_response: Option<Message>,
     pending_commands: VecDeque<CommandToChargingPoint>,
     call_response_tracker: PendingCalls,
@@ -40,7 +40,6 @@ impl OcppInterface {
         OcppInterface {
             notif_tx,
             can_send_actions: false,
-            send_action_id: 0,
             pending_response: None,
             pending_commands: VecDeque::new(),
             call_response_tracker: PendingCalls::new(),
@@ -459,8 +458,10 @@ impl OcppInterface {
             };
 
             for action in actions.into_iter() {
-                self.send_action_id += 1;
-                let call = Call::new(format!("{}.charge-system", self.send_action_id), action);
+                let call = Call::new(
+                    format!("{}.charge-system", Utc::now().timestamp_millis()),
+                    action,
+                );
                 match self
                     .call_response_tracker
                     .send_call(call)
