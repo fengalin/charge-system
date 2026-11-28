@@ -33,10 +33,8 @@ pub struct ClientState {
     pub last_rx_ts: Option<i64>,
     /// Selected tab (persisted; the DOM's `active` classes mirror it).
     pub tab: String,
-    /// Remaining charging time as last reported by the server:
-    /// `(seconds remaining, client-ms instant of the report)`. The countdown
-    /// interpolates from this re-baseline between updates.
-    pub window: i64, // metrics window in ms
+    /// metrics window in ms
+    pub window: i64,
     pub power: bool,
     pub energy: bool,
     pub voltage: bool,

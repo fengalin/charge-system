@@ -227,7 +227,7 @@ fn render_soc() {
     }
 }
 
-fn render_tiles() {
+pub(crate) fn render_tiles() {
     let tiles: Option<Vec<(&str, String)>> = state::with_state(|s| {
         let srv = s.server.as_ref()?;
         let last = s.metrics.last();

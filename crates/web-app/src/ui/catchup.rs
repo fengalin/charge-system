@@ -16,8 +16,8 @@ use charge_system_common_model::{
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::ui::render::{active_tab, render};
-use crate::ui::{now_ms, plan, with_ui};
+use crate::ui::render::{active_tab, render, render_tiles};
+use crate::ui::{now_ms, with_ui};
 use crate::{api, plot, state};
 
 /// How much a refresh fetches: everything, or just the sample window (e.g.
@@ -57,7 +57,6 @@ pub(crate) fn refresh(scope: RefreshScope) {
                         s.bump_rx_ts(server.ts.0);
                         s.server = Some(server)
                     });
-                    render();
                 }
                 Err(e) => console_error("refresh: state", &e),
             }
@@ -68,7 +67,6 @@ pub(crate) fn refresh(scope: RefreshScope) {
                     state::with_state(|s| {
                         s.events = events.into_iter().rev().collect();
                     });
-                    render();
                 }
                 Err(e) => console_error("refresh: events", &e),
             }
@@ -99,6 +97,8 @@ pub(crate) fn refresh(scope: RefreshScope) {
         });
         if run_again {
             refresh(RefreshScope::All);
+        } else {
+            render();
         }
     });
 }
@@ -126,9 +126,7 @@ pub(crate) fn on_charging_plan(applied: AppliedChargingPlan) {
         refresh(RefreshScope::All);
         return;
     }
-    // The plan's target SoC is a server-side value: like a BmsUpdate it may
-    // re-seed the target-SoC field (skipped while the user is editing).
-    plan::target_sync();
+
     render();
 }
 
@@ -139,26 +137,22 @@ pub(crate) fn on_bms_update((ts, bms): (Ts, Bms)) {
         }
         s.bump_rx_ts(ts.0);
     });
-    // A BmsUpdate is the only event that may re-seed the target-SoC field:
-    // a local edit persists across renders until the server overrides it.
-    plan::target_sync();
+
     render();
 }
 
 pub(crate) fn on_metrics(mv: MeterValueSelection) {
     state::with_state(|s| {
-        s.metrics.push(mv);
-        // Keep the visible window anchored to the newest MeterValues so all
-        // graphs share the same timeframe. MeterValues are time-ordered, so cut
-        // the expired prefix by binary search instead of rescanning the vec.
-        if let Some(last) = s.metrics.last() {
-            let from = last.ts.0 - s.window;
-            let cut = s.metrics.partition_point(|m| m.ts.0 < from);
-            if cut > 0 {
-                s.metrics.drain(..cut);
-            }
+        // keep the metrics buffer to the largest possible window size
+        let from = mv.ts.0 - s.window;
+        let cut = s.metrics.partition_point(|m| m.ts.0 < from);
+        if cut > 0 {
+            s.metrics.drain(..cut);
         }
+        s.metrics.push(mv);
     });
+
+    render_tiles();
     // Redraw every enabled graph on arrival (even when this update carries
     // no value for one of them) so they stay aligned on the same window.
     if active_tab() == "metrics" {
