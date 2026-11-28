@@ -174,12 +174,14 @@ impl Evse {
             self.command_queue
                 .push_back(CommandToChargingPoint::ClearChargingProfile);
         } else {
-            info!(plan = %self.charging_schedule.plan.kind(), "applying plan");
+            info!(plan = %self.charging_schedule.plan.kind(), "(re)applying plan");
+            // FIXME might not be needed
             if let Some(ref cs) = self.charging_session
                 && !cs.is_complete()
             {
                 self.charging_schedule.set_tid(cs.transaction_id());
             }
+
             self.command_queue
                 .push_back(CommandToChargingPoint::SetChargingSchedule(
                     self.charging_schedule.clone(),
@@ -301,6 +303,7 @@ impl Evse {
                             self.charging_session = None;
                         } else if self.saw_finishing {
                             self.bms.reset();
+                            self.set_charging_plan(ChargingPlan::Blocking);
                             self.saw_finishing = false;
                         }
                         self.notif_state(status_ts, notification::ChargeStatus::Available);
@@ -350,10 +353,15 @@ impl Evse {
                             // StatusNotification
                             cs.set_state(&status.status);
 
-                            if matches!(status.status, ChargePointStatus::Charging) {
+                            if matches!(
+                                status.status,
+                                ChargePointStatus::Charging | ChargePointStatus::SuspendedEVSE
+                            ) {
                                 // * ensure periods are set as expected
+                                // * replace the plan with a blocking plan when expired
+                                //   so we don't keep around a expired plan
                                 // * add transaction id FIXME remove if not needed
-                                // * prevent unwanted charging on Mon 0:00 UTC
+                                // * prevent unwanted charging on Mon 0:00 UTC (charging)
                                 self.refresh_charging_schedule();
                             }
 
@@ -371,6 +379,8 @@ impl Evse {
                     }
                     ChargePointStatus::SuspendedEV => {
                         // FIXME reached 100% => not restarting the session?
+                        // Note: this can also be triggered when unlocking the car
+                        //       in which case the session might be restarted
                         if let Some(ref mut cs) = self.charging_session {
                             cs.set_state(status.status.clone());
                             self.notif_session_progress(status_ts);
