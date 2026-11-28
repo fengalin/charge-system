@@ -1,5 +1,7 @@
 use anyhow::Context;
-use charge_system_common_model::notification::{ChargeSystemConnectionState, Notification};
+use charge_system_common_model::notification::{
+    ChargeStatus, ChargeSystemConnectionState, Notification,
+};
 use charge_system_common_model::{meter_value::MeterValueSelection, plan_model::ChargingPlan};
 use chrono::Utc;
 use log::*;
@@ -265,6 +267,12 @@ impl OcppInterface {
             }
             Ok(TypedCallResult::Reset(result)) => {
                 if result.payload.status == v16::enums::ResetStatus::Accepted {
+                    if let Err(err) = self.notif_tx.send(Notification::Status {
+                        ts: chrono::Utc::now().into(),
+                        status: ChargeStatus::Unknown,
+                    }) {
+                        error!("error sending notification: {err}");
+                    }
                     info!(">> reset accepted");
                 } else {
                     error!(">> reset rejected");
