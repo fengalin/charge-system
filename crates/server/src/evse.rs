@@ -182,11 +182,14 @@ impl Evse {
                 self.charging_schedule.set_tid(cs.transaction_id());
             }
 
+            if let Some(target_soc) = self.charging_schedule.plan.target_soc() {
+                self.bms.target_soc = Some(target_soc);
+            }
+
             self.command_queue
                 .push_back(CommandToChargingPoint::SetChargingSchedule(
                     self.charging_schedule.clone(),
                 ));
-            self.bms.target_soc = self.charging_schedule.plan.target_soc();
         }
 
         self.notify_charging_plan(self.charging_schedule.get_applied_plan());
@@ -446,7 +449,7 @@ impl Evse {
 
     fn get_transaction_id() -> i32 {
         (Utc::now()
-            - NaiveDate::from_ymd_opt(2026, 01, 01)
+            - NaiveDate::from_ymd_opt(2026, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap()
