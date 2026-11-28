@@ -162,7 +162,15 @@ impl ChargingSchedule {
         match self.plan {
             Blocking | Unlimited => self.reset_set_time(),
             Deadline { .. } | Asap { .. } => {
-                *self = ChargingSchedule::try_from_charging_plan(self.plan, bms)?;
+                *self = if self
+                    .remaining(Utc::now(), bms)
+                    .is_none_or(|rem| rem.is_zero())
+                {
+                    info!(plan = %self.plan.kind(), "plan expired => replacing with a blocking plan");
+                    ChargingSchedule::new_blocking_active()
+                } else {
+                    ChargingSchedule::try_from_charging_plan(self.plan, bms)?
+                };
             }
         }
 
