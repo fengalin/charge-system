@@ -7,7 +7,7 @@ use charge_system_common_model::{
     meter_value::MeterValueSelection,
     model::{EventLogEntry, Ts},
     notification::ChargeStatus,
-    plan_model::{AppliedChargingPlan, ChargingPlan},
+    plan::{AppliedChargingPlan, ChargingPlan},
 };
 
 use charge_system_web_model::model::{MAX_EVENTS, MAX_METER_VALUES, ServerState};

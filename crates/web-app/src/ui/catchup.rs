@@ -11,7 +11,7 @@ use charge_system_common_model::{
     meter_value::MeterValueSelection,
     model::{EventLogEntry, Ts},
     notification::ChargeStatus,
-    plan_model::AppliedChargingPlan,
+    plan::AppliedChargingPlan,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;

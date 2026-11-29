@@ -9,10 +9,8 @@ use charge_system_common_model::{
     bms::{self, SoC},
     model::Ts,
     notification::ChargeStatus,
-    plan as plan_math,
-    plan_model::{ChargingPlan, PlanKind, PlanPreview},
+    plan::{ChargingPlan, PlanKind, PlanPreview},
 };
-use charge_system_web_model::model::PlanRequest;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlButtonElement, HtmlInputElement};
@@ -105,7 +103,7 @@ fn preset_kind(preset: &str) -> Option<PlanKind> {
 
 pub(crate) fn plan_form_sync() {
     let Some(applied_plan) =
-        state::with_state(|s| s.server.as_ref().map(|srv| srv.charging_plan.plan.clone()))
+        state::with_state(|s| s.server.as_ref().map(|srv| srv.charging_plan.plan))
     else {
         return;
     };
@@ -113,36 +111,10 @@ pub(crate) fn plan_form_sync() {
     // Plan kind (chip + which option fields are visible).
     set_kind_ui(kind_preset(&applied_plan));
 
-    match applied_plan {
-        ChargingPlan::Deadline {
-            mut deadline,
-            power_limit,
-            ..
-        } => {
-            let date = dom::input("deadline-date");
-            let time = dom::input("deadline-time");
-            if !date.matches(":focus").unwrap_or(false) && !time.matches(":focus").unwrap_or(false)
-            {
-                // mirror the server's "today or tomorrow" rule — next occurrence of that time.
-                // FIXME shouldn't be necessary: the server already takes care of that
-                let now_ms = now_or_server_ts();
-                if deadline.0 <= now_ms {
-                    deadline.0 += 86_400_000;
-                }
-                let want_date = state::to_local_date(deadline.0);
-                let want_time = state::to_local_time(deadline.0);
-                if date.value() != want_date || time.value() != want_time {
-                    date.set_value(&want_date);
-                    time.set_value(&want_time);
-                }
-            }
-            sync_power_limit(power_limit);
-        }
-        ChargingPlan::Asap { power_limit, .. } => {
-            sync_power_limit(power_limit);
-        }
-        // Blocking / unlimited / off-peak plans have no form fields to mirror.
-        _ => {}
+    if let ChargingPlan::Deadline { power_limit, .. } | ChargingPlan::Asap { power_limit, .. } =
+        applied_plan
+    {
+        sync_power_limit(power_limit);
     }
 }
 
@@ -199,16 +171,15 @@ fn plan_render_preview(p: Option<PlanPreview>) {
     if let Some(first) = p.periods.first() {
         rows.push(("Schedule", fmt_range(first.start.0, p.completes_at.0)));
     }
+
     rows.push((
         "Avg battery power",
-        format!("{:.3} kW", p.avg_battery as f64 / 1000.0),
+        format!("{:.3} kW", p.avg_power as f64 / 1000.0),
     ));
+
     let mut html = String::from("<h2>Preview</h2>");
-    if !p.feasible {
-        html.push_str(&format!(
-            "<div class=\"warn\">{}</div>",
-            p.note.as_deref().unwrap_or("Not feasible")
-        ));
+    if let Some(warn) = p.warning.as_deref() {
+        html.push_str(&format!("<div class=\"warn\">{warn}</div>"));
     }
     html.push_str("<div class=\"kv-grid\">");
     for (l, v) in &rows {
@@ -216,6 +187,7 @@ fn plan_render_preview(p: Option<PlanPreview>) {
             "<div class=\"kv\"><span>{l}</span><b>{v}</b></div>"
         ));
     }
+
     html.push_str("</div>");
     let periods: Vec<String> = p
         .periods
@@ -232,6 +204,7 @@ fn plan_render_preview(p: Option<PlanPreview>) {
             )
         })
         .collect();
+
     if !periods.is_empty() {
         html.push_str("<h3>Periods</h3>");
         html.push_str(&periods.join(""));
@@ -246,17 +219,18 @@ fn plan_render_preview(p: Option<PlanPreview>) {
 /// computation, so it does not touch `plan_req_id` (bumping it here would
 /// suppress the "Plan applied." message of an apply that is still in flight).
 fn plan_do_preview() {
-    let Some(body) = plan_build_body() else {
-        plan_set_msg("Pick a deadline.", false);
+    let Ok(plan) = build_charing_plan().inspect_err(|err| {
+        plan_set_msg(err, false);
+    }) else {
         return;
     };
     // Option-less kinds (blocking / unlimited) have nothing to preview.
-    if matches!(body.kind, PlanKind::Blocking | PlanKind::Unlimited) {
+    if matches!(plan.kind(), PlanKind::Blocking | PlanKind::Unlimited) {
         plan_render_preview(None);
         plan_set_msg("", true);
         return;
     }
-    let Ok(plan) = plan_local_preview(&body).inspect_err(|err| {
+    let Ok(plan) = plan_local_preview(&plan).inspect_err(|err| {
         plan_render_preview(None);
         plan_set_msg(err, false);
     }) else {
@@ -284,21 +258,6 @@ pub(crate) fn plan_schedule_preview() {
 }
 
 // --- plan prep (shared math with the server, `charge_system_web_model::plan`)
-
-/// The SoC the plan math starts from, using the shared re-estimation rule:
-/// a known initial SoC plus the session energy delivered so far (same math the
-/// server applies on `/api/bms/init_soc`, so the preview reacts to the widget
-/// instantly and the state catch-up later confirms it). Falls back to the live
-/// sample SoC when no initial SoC is known.
-fn plan_start_soc() -> SoC {
-    state::with_state(|s| {
-        let Some(srv) = s.server.as_ref() else {
-            return SoC::Unknown;
-        };
-
-        srv.bms.current_soc()
-    })
-}
 
 /// The power-limit value in W, chosen by the preset chips in the form.
 fn plan_power_limit() -> u32 {
@@ -348,7 +307,7 @@ fn set_kind_ui(kind: &str) {
 }
 
 /// The plan kind selected in the form (the active chip).
-fn selected_kind() -> Option<PlanKind> {
+fn selected_kind() -> Result<PlanKind, String> {
     let chips = dom::query_all("#plan-kind-chips .chip");
     for i in 0..chips.length() {
         let Some(chip) = chips.item(i) else {
@@ -360,73 +319,81 @@ fn selected_kind() -> Option<PlanKind> {
         if !chip.class_list().contains("active") {
             continue;
         }
-        return preset_kind(chip.get_attribute("data-preset").as_deref()?);
+        let Some(preset) = chip.get_attribute("data-preset") else {
+            return Err("Plan kind preset not defined.".into());
+        };
+        return preset_kind(&preset).ok_or_else(|| format!("Uknown plan kind preset {preset}."));
     }
-    None
+
+    Err("No plan kind chips.".into())
 }
 
 /// Build the request body from the form, or `None` when a deadline is needed
 /// but missing. Blocking / Unlimited carry no options (`target_soc`,
 /// `deadline` and `power_limit` are `None`); `target_soc` is a *fraction*
 /// (0–1) on the wire.
-fn plan_build_body() -> Option<PlanRequest> {
+fn build_charing_plan() -> Result<ChargingPlan, String> {
+    // FIXME we could want to define a target_soc in unlimited (eventhough a better name would be used)
     let kind = selected_kind()?;
-    match kind {
-        // No options to convey.
-        PlanKind::Blocking | PlanKind::Unlimited => Some(PlanRequest {
-            kind,
-            target_soc: None,
-            deadline: None,
-            power_limit: None,
-        }),
+    let plan = match kind {
+        PlanKind::Blocking => ChargingPlan::Blocking,
+        PlanKind::Unlimited => ChargingPlan::Unlimited,
         PlanKind::Deadline | PlanKind::Asap => {
-            let deadline_date = dom::input("deadline-date");
-            let deadline_time = dom::input("deadline-time");
-            let target = dom::input("target");
-            let target_soc = target.value().parse::<f32>().ok()? / 100.0;
-            Some(PlanRequest {
-                kind,
-                target_soc: Some(target_soc),
-                deadline: match kind {
-                    PlanKind::Deadline => {
-                        // Missing date/time -> `None` body -> "Pick a deadline."
-                        let ms = state::from_local_date_time(
-                            &deadline_date.value(),
-                            &deadline_time.value(),
-                        )?;
-                        Some(Ts(ms))
+            let cur_soc = state::with_state(|s| {
+                let Some(srv) = s.server.as_ref() else {
+                    return SoC::Unknown;
+                };
+                srv.bms.current_soc()
+            });
+            let Some(cur_abs_soc) = cur_soc.absolute() else {
+                return Err("Current SoC unknown, set the initial SoC.".into());
+            };
+
+            let target_soc = dom::input("target")
+                .value()
+                .parse::<f32>()
+                .map_err(|_| "Set the target SoC.".to_string())?
+                / 100.0;
+            if target_soc <= cur_abs_soc {
+                return Err(format!("Target SoC must be > current SoC ({cur_soc} %)."));
+            }
+
+            match kind {
+                PlanKind::Deadline => {
+                    let deadline_date = dom::input("deadline-date");
+                    let deadline_time = dom::input("deadline-time");
+                    let Some(ms) =
+                        state::from_local_date_time(&deadline_date.value(), &deadline_time.value())
+                    else {
+                        return Err("Pick a deadline.".into());
+                    };
+                    ChargingPlan::Deadline {
+                        deadline: Ts(ms),
+                        target_soc,
+                        power_limit: plan_power_limit(),
                     }
-                    _ => None,
+                }
+                PlanKind::Asap => ChargingPlan::Asap {
+                    target_soc,
+                    power_limit: plan_power_limit(),
                 },
-                power_limit: Some(plan_power_limit()),
-            })
+                _ => unreachable!(),
+            }
         }
-    }
+    };
+
+    Ok(plan)
 }
 
 /// Preview the plan **client-side** with the shared `plan::compute`: the
 /// front end already holds the `Bms` (from `/api/state`) and the
 /// current SoC, and the server recomputes the identical preview when the plan
 /// is applied (single implementation, `charge_system_web_model::plan`).
-fn plan_local_preview(body: &PlanRequest) -> Result<Option<PlanPreview>, String> {
-    // The option-less kinds have nothing to preview.
-    let (target_soc, power_limit) = match body.kind {
-        PlanKind::Deadline | PlanKind::Asap => {
-            let Some(target_and_power) = Option::zip(body.target_soc, body.power_limit) else {
-                return Err("Missing target SoC and/or power limit".to_string());
-            };
-
-            target_and_power
-        }
-        PlanKind::Blocking | PlanKind::Unlimited => return Ok(None),
-    };
-
+fn plan_local_preview(plan: &ChargingPlan) -> Result<Option<PlanPreview>, String> {
     state::with_state(|s| {
         s.server.as_ref().map(|srv| {
             let now = chrono::Utc::now();
-            let deadline = body.deadline.map(|t| t.to_utc());
-            plan_math::compute(body.kind, now, target_soc, deadline, power_limit, &srv.bms)
-                .map(Some)
+            PlanPreview::try_from(plan, now, &srv.bms).map_err(|err| err.to_string())
         })
     })
     .unwrap_or_else(|| Err("Waiting for server synchronisation.".to_string()))
@@ -790,40 +757,24 @@ pub(crate) fn init_plan(on_change: Rc<dyn Fn() + 'static>) {
     on(&dom::el_html("plan-apply"), "click", {
         let oc = on_change.clone();
         move |_e| {
-            let Some(body) = plan_build_body() else {
-                plan_set_msg("Pick a deadline.", false);
+            let Ok(plan) = build_charing_plan().inspect_err(|err| {
+                plan_set_msg(err, false);
+            }) else {
                 return;
             };
-            if matches!(body.kind, PlanKind::Deadline | PlanKind::Asap) {
-                let start_soc = plan_start_soc();
-                let Some(raw_soc) = start_soc.inner() else {
-                    plan_set_msg("No SoC known yet: set the initial SoC.", false);
-                    return;
-                };
-
-                let target = body.target_soc.expect("set above");
-                if target <= raw_soc {
-                    plan_set_msg(
-                        &format!("Target SoC must be > current SoC ({start_soc} %)."),
-                        false,
-                    );
-                    return;
-                }
-            }
 
             // Replacing a plan that actually charges (deadline / ASAP) needs
             // an explicit confirm.
             let active = state::with_state(|s| s.server.as_ref().map(|srv| srv.charging_plan.plan));
             match active {
-                Some(p @ (ChargingPlan::Deadline { .. } | ChargingPlan::Asap { .. })) => {
-                    let body = body.clone();
+                Some(ChargingPlan::Deadline { .. } | ChargingPlan::Asap { .. }) => {
                     let oc = oc.clone();
                     confirm_show(
-                        format!("Replace the active {} plan?", p.kind()),
-                        Box::new(move || do_apply_plan(body, &oc)),
+                        format!("Replace the active {} plan?", plan.kind()),
+                        Box::new(move || do_apply_plan(plan, &oc)),
                     );
                 }
-                _ => do_apply_plan(body, &oc),
+                _ => do_apply_plan(plan, &oc),
             }
         }
     });
@@ -836,7 +787,7 @@ pub(crate) fn init_plan(on_change: Rc<dyn Fn() + 'static>) {
 
 /// Send the plan to the server (the apply button path — direct or after the
 /// confirm dialog). The request id guards against out-of-order responses.
-fn do_apply_plan(body: PlanRequest, on_change: &Rc<dyn Fn() + 'static>) {
+fn do_apply_plan(plan: ChargingPlan, on_change: &Rc<dyn Fn() + 'static>) {
     let apply_btn: HtmlButtonElement = dom::el_html("plan-apply")
         .dyn_into()
         .expect("apply is a button");
@@ -848,7 +799,7 @@ fn do_apply_plan(body: PlanRequest, on_change: &Rc<dyn Fn() + 'static>) {
     });
     let oc = on_change.clone();
     spawn_local(async move {
-        let res = api::apply_plan(&body).await;
+        let res = api::apply_plan(&plan).await;
         // The button re-enables only when the *last* in-flight apply settles:
         // `plan_req_id` alone can't gate this — an init-SoC commit may bump it
         // mid-flight, which would leave the button disabled forever.

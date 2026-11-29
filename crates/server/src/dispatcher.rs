@@ -140,7 +140,7 @@ impl Dispatcher {
                         bail!("cmd chan terminated");
                     };
 
-                    info!("pushing command {cmd:?}");
+                    info!("handling command {cmd:?}");
                     match cmd {
                         // Local EVSE state updates, no OCPP call involved
                         // (applied the same way as the CLI does).

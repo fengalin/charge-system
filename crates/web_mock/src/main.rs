@@ -19,6 +19,7 @@ use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use charge_system_common_model::plan::PlanPreview;
 use chrono::{DateTime, Duration, Utc};
 use futures::stream;
 use serde::Deserialize;
@@ -31,8 +32,7 @@ use charge_system_common_model::{
     meter_value::MeterValueSelection,
     model::{EventLogEntry, Ts},
     notification::{ChargeStatus, Notification},
-    plan,
-    plan_model::{AppliedChargingPlan, ChargingPlan, PlanKind},
+    plan::{AppliedChargingPlan, ChargingPlan},
 };
 use charge_system_web_model::model::{MAX_EVENTS, MAX_METER_VALUES, ServerState};
 
@@ -231,83 +231,68 @@ async fn get_events(State(st): State<AppState>, Query(_q): Query<EventsQuery>) -
     json(&events)
 }
 
-/// Mirror of the server's `evse_plan`: web plan request -> EVSE plan model.
-fn evse_plan(req: &charge_system_web_model::model::PlanRequest) -> ChargingPlan {
-    match req.kind {
-        PlanKind::Deadline => ChargingPlan::Deadline {
-            deadline: req.deadline.expect("validated"),
-            target_soc: req.target_soc.expect("validated"),
-            power_limit: req.power_limit.expect("validated"),
-        },
-        PlanKind::Asap => ChargingPlan::Asap {
-            target_soc: req.target_soc.expect("validated"),
-            power_limit: req.power_limit.expect("validated"),
-        },
-        PlanKind::Blocking => ChargingPlan::Blocking,
-        PlanKind::Unlimited => ChargingPlan::Unlimited,
-    }
-}
-
 /// Mirrors the server: validate, apply on the "EVSE" (world + BMS target),
 /// and let the `ChargingPlan` notification carry the outcome to clients.
 #[allow(clippy::result_large_err)] // dev-only harness: errors are full axum Responses
 async fn apply_plan(
     State(st): State<AppState>,
-    JsonBody(req): JsonBody<charge_system_web_model::model::PlanRequest>,
+    JsonBody(plan): JsonBody<ChargingPlan>,
 ) -> Result<Json<serde_json::Value>, Response> {
+    use ChargingPlan::*;
     // Mirror of the server's validation: only Deadline / Asap carry options.
-    if matches!(req.kind, PlanKind::Deadline | PlanKind::Asap) {
-        let target_soc = *req
-            .target_soc
-            .as_ref()
-            .ok_or_else(|| bad_request("target_soc is required for this plan kind"))?;
-        // `!(0 < t && t <= 1)` also rejects NaN.
-        if !(0.0..=1.0).contains(&target_soc) {
-            return Err(bad_request("target_soc must be in (0, 1]"));
+    let applied = match &plan {
+        Blocking | Unlimited => {
+            let applied = AppliedChargingPlan {
+                plan,
+                periods: vec![],
+            };
+            st.world.lock().await.charging_plan = applied.clone();
+
+            applied
         }
-        let power_limit = req.power_limit.unwrap_or(0);
-        if power_limit <= bms::STATIC_LOSS {
-            return Err(bad_request(format!(
-                "power limit must exceed the {} W static loss",
-                bms::STATIC_LOSS
-            )));
+        Deadline {
+            target_soc,
+            power_limit,
+            ..
         }
-    }
-    if req.kind == PlanKind::Deadline && req.deadline.is_none() {
-        return Err(bad_request("deadline is required for deadline plans"));
-    }
-    let plan = evse_plan(&req);
-    let applied = {
-        let mut w = st.world.lock().await;
-        // The server derives its charging schedule from the same shared plan
-        // math as the preview; mirror that here (Deadline / Asap only —
-        // Blocking / unlimited have no periods).
-        let periods = match req.kind {
-            PlanKind::Deadline | PlanKind::Asap => {
-                plan::compute(
-                    req.kind,
-                    Utc::now(),
-                    req.target_soc.expect("validated"),
-                    req.deadline.map(|t| t.to_utc()),
-                    req.power_limit.expect("validated"),
-                    &w.bms,
-                )
-                .unwrap()
-                .periods
+        | Asap {
+            target_soc,
+            power_limit,
+        } => {
+            // `!(0 < t && t <= 1)` also rejects NaN.
+            if !(0.0..=1.0).contains(target_soc) {
+                return Err(bad_request("target_soc must be in (0, 1]"));
             }
-            _ => vec![],
-        };
-        let applied = AppliedChargingPlan { plan, periods };
-        // `Unlimited` means "no plan in effect", like the server's world; the
-        // BMS target mirrors the active plan (like the server's EVSE).
-        w.charging_plan = applied.clone();
-        w.bms.target_soc = applied.plan.target_soc();
-        applied
+            if *power_limit <= bms::STATIC_LOSS {
+                return Err(bad_request(format!(
+                    "power limit must exceed the {} W static loss",
+                    bms::STATIC_LOSS
+                )));
+            }
+
+            let mut w = st.world.lock().await;
+            let preview = PlanPreview::try_from(&plan, Utc::now(), &w.bms)
+                .expect("valide")
+                .expect("deadline & asap always return a plan");
+
+            let applied = AppliedChargingPlan {
+                plan,
+                periods: preview.periods,
+            };
+            // `Unlimited` means "no plan in effect", like the server's world; the
+            // BMS target mirrors the active plan (like the server's EVSE).
+            w.charging_plan = applied.clone();
+            w.bms.target_soc = applied.plan.target_soc();
+
+            applied
+        }
     };
+
     let _ = st
         .front_end_tx
         .send(Notification::ChargingPlan(applied))
         .ok();
+
     Ok(ok_json())
 }
 
@@ -480,9 +465,17 @@ async fn drive(st: AppState) {
                 power_limit: 7_000,
             };
             // Periods from the same shared plan math as the preview.
-            let periods = plan::compute(PlanKind::Asap, Utc::now(), 0.90, None, 7_000, &w.bms)
-                .unwrap()
-                .periods;
+            let periods = PlanPreview::try_from(
+                &ChargingPlan::Asap {
+                    target_soc: 0.90,
+                    power_limit: 7_000,
+                },
+                Utc::now(),
+                &w.bms,
+            )
+            .unwrap()
+            .unwrap()
+            .periods;
             w.charging_plan = AppliedChargingPlan { plan, periods };
             w.push_event(EventLogEntry {
                 ts,

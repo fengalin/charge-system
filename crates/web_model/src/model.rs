@@ -12,43 +12,13 @@
 use serde::{Deserialize, Serialize};
 
 use charge_system_common_model::{
-    bms::Bms,
-    model::Ts,
-    notification::ChargeStatus,
-    plan_model::{AppliedChargingPlan, PlanKind},
+    bms::Bms, model::Ts, notification::ChargeStatus, plan::AppliedChargingPlan,
 };
 
 /// Metric values kept in memory (a few days at the default ~150 s cadence).
 pub const MAX_METER_VALUES: usize = 2048;
 /// Status-change entries kept in the event log.
 pub const MAX_EVENTS: usize = 32;
-
-/// Request body for `/api/plans/apply`.
-///
-/// `Serialize` is needed by the WASM front end (it builds the request); the
-/// server only ever deserializes it.
-///
-/// `kind` selects the plan: `Deadline` / `Asap` carry their options below,
-/// while `Blocking` and `Unlimited` have none (the fields are `None`).
-///
-/// `target_soc` is a *fraction* 0–1 (see [`Plan`]); the form's percent value
-/// is divided by 100 before sending (web-app/src/ui).
-///
-/// `power_limit` is the user-chosen grid power limit in W for the plan's
-/// charging period(s), as set by the power-limit widget in the plan form.
-/// It is clamped to the CP's `max_power` by `plan::compute`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)] // catch typos / stale clients at the boundary
-// FIXME should be an enum
-pub struct PlanRequest {
-    pub kind: PlanKind,
-    #[serde(default)]
-    pub target_soc: Option<f32>,
-    #[serde(default)]
-    pub deadline: Option<Ts>,
-    #[serde(default)]
-    pub power_limit: Option<u32>,
-}
 
 /// Full state returned by `GET /api/state`.
 ///

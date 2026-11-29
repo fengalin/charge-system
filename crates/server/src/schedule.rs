@@ -1,25 +1,17 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use charge_system_common_model::{
-    bms::{self, Bms, BmsError},
-    plan_model::{
-        AppliedChargingPlan, ChargingPeriod, ChargingPlan, ChargingPlanError, PlanKind,
-        RemainingDurationEnergy,
+    bms::Bms,
+    plan::{
+        AppliedChargingPlan, ChargingPeriod, ChargingPlan, ChargingPlanError, ChargingPreviewError,
+        PlanKind, PlanPreview, RemainingDurationEnergy,
     },
 };
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use ocpp_rs::v16::{call, data_types as ocpp_v16, enums::*};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const DEFAULT_NB_OF_PHASES: i32 = 1;
-
-#[derive(Debug, thiserror::Error)]
-pub enum ChargingScheduleError {
-    #[error("end {end} is earlier than start {start}")]
-    EndEarlierThanStart { start: String, end: String },
-    #[error("Couldn't compute energy to add: {0}")]
-    TargetSoCToEnergy(#[from] BmsError),
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChargingSchedule {
@@ -53,99 +45,38 @@ impl ChargingSchedule {
     pub fn try_from_charging_plan(
         plan: ChargingPlan,
         bms: &Bms,
-    ) -> Result<ChargingSchedule, ChargingScheduleError> {
+    ) -> Result<ChargingSchedule, ChargingPreviewError> {
         use ChargingPlan::*;
         match &plan {
             Blocking => Ok(ChargingSchedule::new_blocking_active()),
             Deadline {
-                deadline,
+                target_soc,
+                power_limit,
+                ..
+            }
+            | Asap {
                 target_soc,
                 power_limit,
             } => {
-                let energy_to_add = bms.target_soc_to_energy(*target_soc)?;
+                info!(%plan, %bms, "preparing plan");
 
-                let available_power = power_limit.saturating_sub(bms::STATIC_LOSS);
-                // FIXME would also need a ponderation in case of variations due to DPM
-                let duration_s = energy_to_add as u64 * 60 * 60 / available_power as u64;
-                let energy_needed = duration_s * *power_limit as u64 / 60 / 60;
-                // FIXME add extra duration as we get closer to 100% SoC
+                let preview =
+                    PlanPreview::try_from(&plan, Utc::now(), bms)?.expect("defined for Deadline");
 
-                let now = Utc::now();
-                let today = now.date_naive();
-                let delta = TimeDelta::seconds(duration_s as _);
-                let mut start = deadline.to_utc() - delta;
-                info!(
-                    cur_soc = %bms.current_soc(),
-                    target_soc = %bms.target_soc_str(),
-                    energy_to_add = %(energy_to_add as f32 / 1_000.0),
-                    energy_needed = %(energy_needed as f32 / 1_000.0),
-                    loss = %((1.0 - (energy_to_add as f32 / energy_needed as f32)) * 100.0),
-                    duration_mn = %delta.num_minutes(),
-                    "preparing schedule",
-                );
+                let first = preview.periods.first().expect("at least one");
 
-                loop {
-                    if start + TimeDelta::minutes(2) > now {
-                        // FIXME added a safety margin, needs more thinking + const / conf
-                        break;
-                    }
-                    // charging would have needed to start earlier => select next day
-                    start += TimeDelta::days(1);
-                }
-                if start.date_naive() != today {
-                    warn!("charging schedule can't start today");
-                }
-
-                let start_local = start.with_timezone(&Local);
+                let start_local = first.start.to_utc().with_timezone(&Local);
                 info!(
                     start_local = %start_local,
-                    end_local = %(start_local + delta),
+                    end_local = %(start_local + Duration::from_secs(preview.duration)),
                     target_soc = %(*target_soc * 100.0),
-                    "deadline charging schedule",
+                    power_limit = %(*power_limit as f32 / 1_000.0),
+                    energy_needed = %(preview.energy_needed as f32 / 1_000.0),
+                    "prepared charging schedule",
                 );
 
-                // FIXME add a charging plan to span off teak periods
-
-                let start = start.into();
-
                 Ok(ChargingSchedule {
-                    periods: vec![ChargingPeriod {
-                        start,
-                        duration_s,
-                        power_limit: *power_limit,
-                    }],
-                    plan,
-                    ..Default::default()
-                })
-            }
-            Asap {
-                target_soc,
-                power_limit,
-            } => {
-                let energy_to_add = bms.target_soc_to_energy(*target_soc)?;
-
-                let available_power = power_limit.saturating_sub(bms::STATIC_LOSS);
-                let duration_s = energy_to_add as u64 * 60 * 60 / available_power as u64;
-
-                let now = Utc::now();
-                let delta = TimeDelta::seconds(duration_s as _);
-                let now_local = now.with_timezone(&Local);
-                info!(
-                    start_local = %now_local,
-                    end_local = %(now_local + delta),
-                    target_soc = %(*target_soc * 100.0),
-                    energy_to_add = %(energy_to_add as f32 / 1_000.0),
-                    "asap charging schedule",
-                );
-
-                let start = now.into();
-
-                Ok(ChargingSchedule {
-                    periods: vec![ChargingPeriod {
-                        start,
-                        duration_s,
-                        power_limit: *power_limit,
-                    }],
+                    periods: preview.periods,
                     plan,
                     ..Default::default()
                 })
@@ -157,7 +88,7 @@ impl ChargingSchedule {
         }
     }
 
-    pub fn refresh(&mut self, bms: &Bms) -> Result<(), ChargingScheduleError> {
+    pub fn refresh(&mut self, bms: &Bms) -> Result<(), ChargingPreviewError> {
         use ChargingPlan::*;
         match self.plan {
             Blocking | Unlimited => self.reset_set_time(),
@@ -533,7 +464,9 @@ impl CharginPlanExt for ChargingPlan {
 
 #[cfg(test)]
 mod tests {
-    use charge_system_common_model::bms::MAX_POWER;
+    use charge_system_common_model::bms::{
+        DEFAULT_CAPACITY, MAX_AVAILABLE_POWER, MAX_POWER, STATIC_LOSS,
+    };
     use chrono::NaiveTime;
 
     use super::*;
@@ -590,7 +523,7 @@ mod tests {
                 },
                 ocpp_v16::ChargingSchedulePeriod {
                     start_period: period2_start_delta.num_seconds() as _,
-                    limit: bms::MAX_POWER as _,
+                    limit: MAX_POWER as _,
                     number_phases: Some(1),
                 },
                 ocpp_v16::ChargingSchedulePeriod {
@@ -628,7 +561,7 @@ mod tests {
                 .add_period(ChargingPeriod {
                     start: period2_start.and_utc().into(),
                     duration_s: period2_duration.num_seconds() as _,
-                    power_limit: bms::MAX_POWER,
+                    power_limit: MAX_POWER,
                 }),
         )
         .set_schedule_instant(set_schedule_instant.and_utc())
@@ -649,7 +582,7 @@ mod tests {
                 },
                 ocpp_v16::ChargingSchedulePeriod {
                     start_period: period2_start_delta.num_seconds() as _,
-                    limit: bms::MAX_POWER as _,
+                    limit: MAX_POWER as _,
                     number_phases: Some(1),
                 },
                 ocpp_v16::ChargingSchedulePeriod {
@@ -703,7 +636,7 @@ mod tests {
                 },
                 ocpp_v16::ChargingSchedulePeriod {
                     start_period: period2_start_delta.num_seconds() as _,
-                    limit: bms::MAX_POWER as _,
+                    limit: MAX_POWER as _,
                     number_phases: Some(1),
                 },
                 ocpp_v16::ChargingSchedulePeriod {
@@ -762,7 +695,7 @@ mod tests {
                 },
                 ocpp_v16::ChargingSchedulePeriod {
                     start_period: (period1_start_delta + period1_duration).num_seconds() as _,
-                    limit: bms::MAX_POWER as _,
+                    limit: MAX_POWER as _,
                     number_phases: Some(1),
                 },
                 ocpp_v16::ChargingSchedulePeriod {
@@ -830,15 +763,12 @@ mod tests {
 
     #[test]
     pub fn deadline() {
-        use charge_system_common_model::bms;
-
         crate::tests::init();
 
         const INITIAL_SOC: f32 = 0.30;
         const TARGET_SOC: f32 = 0.60;
-        const ENERGY_TO_ADD: u32 =
-            ((TARGET_SOC - INITIAL_SOC) * bms::DEFAULT_CAPACITY as f32) as u32;
-        const DURATION_S: u64 = ENERGY_TO_ADD as u64 * 60 * 60 / bms::MAX_AVAILABLE_POWER as u64;
+        const ENERGY_TO_ADD: u32 = ((TARGET_SOC - INITIAL_SOC) * DEFAULT_CAPACITY as f32) as u32;
+        const DURATION_S: u64 = ENERGY_TO_ADD as u64 * 60 * 60 / MAX_AVAILABLE_POWER as u64;
 
         let now = Utc::now();
 
@@ -847,18 +777,18 @@ mod tests {
             now + TimeDelta::seconds(DURATION_S as _) - TimeDelta::minutes(10);
 
         // unknown initial SoC
-        let bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let bms = Bms::builder(DEFAULT_CAPACITY)
             .target_soc(TARGET_SOC)
             .build();
         let plan = ChargingPlan::Deadline {
             deadline: end_time_can_start_today.into(),
             target_soc: TARGET_SOC,
-            power_limit: bms::MAX_POWER,
+            power_limit: MAX_POWER,
         };
         assert!(ChargingSchedule::try_from_charging_plan(plan, &bms).is_err());
 
         // known initial SoC, can start today
-        let bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(1000)
             .current_energy(1000)
             .initial_soc(INITIAL_SOC)
@@ -867,7 +797,7 @@ mod tests {
         let plan = ChargingPlan::Deadline {
             deadline: end_time_can_start_today.into(),
             target_soc: TARGET_SOC,
-            power_limit: bms::MAX_POWER,
+            power_limit: MAX_POWER,
         };
         let charging_schedule = ChargingSchedule::try_from_charging_plan(plan, &bms).unwrap();
         let start = (end_time_can_start_today - TimeDelta::seconds(DURATION_S as _)).into();
@@ -883,7 +813,7 @@ mod tests {
         assert_eq!(ref_schedule, charging_schedule);
 
         // known initial SOC, can't start today
-        let bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(1000)
             .current_energy(1000)
             .initial_soc(INITIAL_SOC)
@@ -892,7 +822,7 @@ mod tests {
         let plan = ChargingPlan::Deadline {
             deadline: end_time_can_not_start_today.into(),
             target_soc: TARGET_SOC,
-            power_limit: bms::MAX_POWER,
+            power_limit: MAX_POWER,
         };
         let charging_schedule = ChargingSchedule::try_from_charging_plan(plan, &bms).unwrap();
         // needs to start tomorrow
@@ -915,7 +845,7 @@ mod tests {
     fn remaining() {
         crate::tests::init();
 
-        let bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(1000)
             .initial_soc(20.0)
             .current_energy(1635)
@@ -957,11 +887,11 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: period1_duration + period2_duration,
-                energy: ((period1_limit as u64 - bms::STATIC_LOSS as u64)
+                energy: ((period1_limit as u64 - STATIC_LOSS as u64)
                     * (period1_duration.num_seconds() as u64)
                     / 60
                     / 60
-                    + bms::MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
+                    + MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
                         / 60
                         / 60) as u32
             }),
@@ -973,11 +903,11 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: during_period1_dur + period2_duration,
-                energy: ((period1_limit as u64 - bms::STATIC_LOSS as u64)
+                energy: ((period1_limit as u64 - STATIC_LOSS as u64)
                     * (during_period1_dur.num_seconds() as u64)
                     / 60
                     / 60
-                    + bms::MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
+                    + MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
                         / 60
                         / 60) as u32
             }),
@@ -989,7 +919,7 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: period2_duration,
-                energy: (bms::MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
+                energy: (MAX_AVAILABLE_POWER as u64 * (period2_duration.num_seconds() as u64)
                     / 60
                     / 60) as u32
             }),
@@ -1001,8 +931,7 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: during_period2_dur,
-                energy: (bms::MAX_AVAILABLE_POWER as u64
-                    * (during_period2_dur.num_seconds() as u64)
+                energy: (MAX_AVAILABLE_POWER as u64 * (during_period2_dur.num_seconds() as u64)
                     / 60
                     / 60) as u32
             }),
@@ -1018,20 +947,20 @@ mod tests {
     fn remaining_unlimited() {
         crate::tests::init();
 
-        let bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(1000)
             .initial_soc(0.20)
             .target_soc(0.55)
             .build();
 
-        let energy_to_add = ((0.55 - 0.2) * bms::DEFAULT_CAPACITY as f32) as u64;
+        let energy_to_add = ((0.55 - 0.2) * DEFAULT_CAPACITY as f32) as u64;
 
         // FIXME unlimited could come with a target SoC
         let schedule = ChargingSchedule::new_unlimited_active();
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: chrono::Duration::seconds(
-                    (energy_to_add * 60 * 60 / bms::MAX_AVAILABLE_POWER as u64) as _
+                    (energy_to_add * 60 * 60 / MAX_AVAILABLE_POWER as u64) as _
                 ),
                 energy: energy_to_add as u32,
             }),
