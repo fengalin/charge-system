@@ -81,7 +81,7 @@ impl UnixSocketNotifier {
                 | Notification::BmsUpdate { .. }
                 | Notification::Connection { .. }
                 | Notification::ChargingPlan(_) => (),
-                Notification::MeterValues(_) => continue,
+                Notification::Metrics(_) => continue,
             }
 
             buf.clear();

@@ -73,7 +73,7 @@ impl AppState {
                 world.last_ts = ts.to_utc();
                 world.bms = bms.clone();
             }
-            Notification::MeterValues(meter_values) => {
+            Notification::Metrics(meter_values) => {
                 let mut world = self.world.lock().await;
                 world.last_ts = meter_values.ts.to_utc();
                 // A sample with a defined energy is the source of the world

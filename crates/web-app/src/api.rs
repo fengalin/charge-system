@@ -184,7 +184,7 @@ fn urlenc(s: &str) -> String {
 
 pub struct StreamHandlers {
     pub on_bms_update: Box<dyn Fn((Ts, Bms))>,
-    pub on_meter_values: Box<dyn Fn(MeterValueSelection)>,
+    pub on_metrics: Box<dyn Fn(MeterValueSelection)>,
     pub on_status: Box<dyn Fn((Ts, ChargeStatus))>,
     pub on_charging_plan: Box<dyn Fn(AppliedChargingPlan)>,
     pub on_open: Box<dyn Fn()>,
@@ -226,12 +226,12 @@ pub fn connect_stream(h: StreamHandlers) -> Result<EventSource, String> {
 
     on_notification(
         &es,
-        "meter_values",
+        "metrics",
         |n| match n {
-            Notification::MeterValues(m) => Some(m),
+            Notification::Metrics(m) => Some(m),
             _ => None,
         },
-        h.on_meter_values,
+        h.on_metrics,
     )?;
     on_notification(
         &es,
