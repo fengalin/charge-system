@@ -29,4 +29,3 @@ pub mod meter_value;
 pub mod model;
 pub mod notification;
 pub mod plan;
-pub mod plan_model;

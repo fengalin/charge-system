@@ -9,7 +9,7 @@ use tracing::error;
 
 use charge_system_common_model::{
     bms::{Bms, SoC},
-    plan_model::{ChargingPeriod, ChargingPlan},
+    plan::{ChargingPeriod, ChargingPlan},
 };
 
 use crate::{

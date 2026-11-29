@@ -9,7 +9,7 @@ use charge_system_common_model::notification::{self, Notification};
 use charge_system_common_model::{
     bms::Bms,
     meter_value::MeterValueSelection,
-    plan_model::{AppliedChargingPlan, ChargingPlan},
+    plan::{AppliedChargingPlan, ChargingPlan},
 };
 
 use crate::{

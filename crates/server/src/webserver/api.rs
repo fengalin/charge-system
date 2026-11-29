@@ -11,18 +11,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::stream;
-use serde::Deserialize;
 use tower_http::ServiceExt;
 use tower_http::services::ServeDir;
 use tracing::info;
 
 use charge_system_common_model::{
-    bms,
     meter_value::MeterValueSelection,
     model::{EventLogEntry, Ts},
-    plan_model::{ChargingPlan, PlanKind},
+    plan::ChargingPlan,
 };
-use charge_system_web_model::model::PlanRequest;
 
 use super::state::AppState;
 use crate::ocpp::CommandToChargingPoint;
@@ -115,95 +112,29 @@ where
     }
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct MeterValuesQuery {
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct EventsQuery {
     from: Option<DateTime<Utc>>,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetMeterValueSampleIntervalRequest {
     interval: u16,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetInitSocRequest {
     /// Last known state of charge at the start of the session, as a
     /// *fraction* 0–1 (see `Bms` / `SoC` invariants).
     soc: f32,
-}
-
-/// Validate the web plan request and translate it into the EVSE's
-/// `ChargingPlan` (the CLI plan model) in one step, so downstream code needs
-/// no `.expect("validated above")`.
-///
-/// The deadline's local time of day is what
-/// `ChargingSchedule::try_from_charging_plan` expects (it recomputes the start
-/// time from the BMS and picks today or
-/// tomorrow), the ASAP kind starts the period now, and Blocking / Unlimited
-/// map onto the same-named variants.
-fn evse_plan(req: &PlanRequest, now: DateTime<Utc>) -> Result<ChargingPlan, ApiError> {
-    // Only the Deadline / Asap kinds carry options; Blocking and Unlimited
-    // have none (their `target_soc` / `power_limit` are ignored).
-    if matches!(req.kind, PlanKind::Deadline | PlanKind::Asap) {
-        // `target_soc` is a *fraction* 0–1 (see `PlanRequest` /
-        // `charge-system-web-model`). `!(0 < t && t <= 1)` also rejects NaN.
-        let target_soc = *req
-            .target_soc
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("target_soc is required for this plan kind"))?;
-        if !(0.0 < target_soc && target_soc <= 1.0) {
-            return Err(ApiError::bad_request("target_soc must be in (0, 1]"));
-        }
-        let power_limit = *req
-            .power_limit
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("power limit is required for this plan kind"))?;
-        // A limit at or below the static loss delivers no power to the
-        // battery (`plan::compute` divides by `limit - STATIC_LOSS`).
-        if power_limit <= bms::STATIC_LOSS {
-            return Err(ApiError::bad_request(format!(
-                "power limit must exceed the {} W static loss",
-                bms::STATIC_LOSS
-            )));
-        }
-        if req.kind == PlanKind::Deadline {
-            let d = req
-                .deadline
-                .ok_or_else(|| ApiError::bad_request("deadline is required for deadline plans"))?;
-            if d <= Ts::from_utc(now) {
-                return Err(ApiError::bad_request("deadline must be in the future"));
-            }
-            if d > Ts::from_utc(now) + chrono::Duration::hours(48) {
-                return Err(ApiError::bad_request(
-                    "deadline must be within the next 48 h",
-                ));
-            }
-            Ok(ChargingPlan::Deadline {
-                deadline: d.to_utc().into(),
-                target_soc,
-                power_limit,
-            })
-        } else {
-            Ok(ChargingPlan::Asap {
-                target_soc,
-                power_limit,
-            })
-        }
-    } else {
-        Ok(match req.kind {
-            PlanKind::Blocking => ChargingPlan::Blocking,
-            PlanKind::Unlimited => ChargingPlan::Unlimited,
-            _ => unreachable!("checked above"),
-        })
-    }
 }
 
 pub fn router(st: AppState) -> Router {
@@ -283,17 +214,15 @@ async fn get_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) ->
 
 async fn apply_plan(
     State(st): State<AppState>,
-    JsonBody(req): JsonBody<PlanRequest>,
+    JsonBody(plan): JsonBody<ChargingPlan>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let plan = evse_plan(&req, Utc::now())?;
-
     // Apply the plan on the EVSE: the dispatcher runs `evse.set_charging_plan`
     // (BMS-based schedule computation, DB persistence, SetChargingProfile
     // queued for the charging point) and broadcasts a `ChargingPlan`
     // notification, which updates the webserver's world and reaches this page
     // through the SSE stream.
+    info!(%plan, "applying plan");
     send_cmd(&st, CommandToChargingPoint::SetChargingPlan(plan)).await?;
-    info!(kind = ?req.kind, target = ?req.target_soc, "plan applied");
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

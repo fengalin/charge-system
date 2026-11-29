@@ -8,9 +8,9 @@ use charge_system_common_model::{
     meter_value::MeterValueSelection,
     model::{EventLogEntry, Ts},
     notification::{ChargeStatus, Notification},
-    plan_model::AppliedChargingPlan,
+    plan::{AppliedChargingPlan, ChargingPlan},
 };
-use charge_system_web_model::model::{PlanRequest, ServerState};
+use charge_system_web_model::model::ServerState;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
@@ -126,8 +126,8 @@ pub async fn get_events() -> Result<Vec<EventLogEntry>, String> {
 
 /// The server answers `{ "ok": true }`; the applied plan itself reaches the
 /// UI through the `charging_plan` SSE event.
-pub async fn apply_plan(body: &PlanRequest) -> Result<(), String> {
-    post_json("/api/plans/apply", body).await?;
+pub async fn apply_plan(plan: &ChargingPlan) -> Result<(), String> {
+    post_json("/api/plans/apply", plan).await?;
     Ok(())
 }
 

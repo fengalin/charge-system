@@ -5,7 +5,7 @@ use charge_system_common_model::{
     bms::Bms,
     model::EventLogEntry,
     notification::ChargeStatus,
-    plan_model::{AppliedChargingPlan, ChargingPlan},
+    plan::{AppliedChargingPlan, ChargingPlan},
 };
 
 use crate::ui::{plan, status_color, status_name};

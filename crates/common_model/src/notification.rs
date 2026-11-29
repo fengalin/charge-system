@@ -8,7 +8,7 @@
 use crate::bms::Bms;
 use crate::meter_value::MeterValueSelection;
 use crate::model::Ts;
-use crate::plan_model::AppliedChargingPlan;
+use crate::plan::AppliedChargingPlan;
 
 pub const UNIX_SOCKET_PATH: &str = "/run/charge_system/socket";
 
