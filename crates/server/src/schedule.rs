@@ -1,11 +1,8 @@
 use std::{fmt, time::Duration};
 
 use charge_system_common_model::{
-    bms::Bms,
-    plan::{
-        AppliedChargingPlan, ChargingPeriod, ChargingPlan, ChargingPlanError, ChargingPreviewError,
-        PlanKind, PlanPreview, RemainingDurationEnergy,
-    },
+    AppliedChargingPlan, Bms, ChargingPlan, PlanKind, PlanPreview,
+    plan::{ChargingPeriod, ChargingPlanError, ChargingPreviewError, RemainingDurationEnergy},
 };
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use ocpp_rs::v16::{call, data_types as ocpp_v16, enums::*};

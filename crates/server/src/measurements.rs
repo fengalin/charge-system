@@ -5,7 +5,7 @@ use std::{cmp, fmt};
 // the shared `charge-system-common-model` crate — the EVSE's focused subset
 // of the OCPP `MeterValue`, also consumed by the web app and the external
 // OLED status app.
-use charge_system_common_model::meter_value::MeterValueSelection;
+use charge_system_common_model::MeterValueSelection;
 use charge_system_common_model::meter_value::ocpp_impls::voltage_eq;
 
 /// DPM energy rounding step from which to report a difference when computing Eq
@@ -220,7 +220,7 @@ impl EnergyTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::model::Ts;
+    use charge_system_common_model::Ts;
 
     #[test]
     fn deserialize_dpm_data_clock() {

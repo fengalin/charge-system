@@ -7,10 +7,7 @@ use std::{
 };
 use tracing::error;
 
-use charge_system_common_model::{
-    bms::{Bms, SoC},
-    plan::{ChargingPeriod, ChargingPlan},
-};
+use charge_system_common_model::{Bms, ChargingPlan, SoC, plan::ChargingPeriod};
 
 use crate::{
     ChargingSchedule, ChargingScheduleState, ChargingSession, ChargingSessionSnapshot,

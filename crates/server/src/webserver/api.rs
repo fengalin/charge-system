@@ -15,11 +15,8 @@ use tower_http::ServiceExt;
 use tower_http::services::ServeDir;
 use tracing::info;
 
-use charge_system_common_model::{
-    meter_value::MeterValueSelection,
-    model::{EventLogEntry, Ts},
-    plan::ChargingPlan,
-};
+use charge_system_common_model::{ChargingPlan, MeterValueSelection, Ts};
+use charge_system_web_model::EventLogEntry;
 
 use super::state::AppState;
 use crate::ocpp::CommandToChargingPoint;

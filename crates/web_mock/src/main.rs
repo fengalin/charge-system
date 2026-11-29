@@ -19,7 +19,7 @@ use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use charge_system_common_model::plan::PlanPreview;
+use charge_system_common_model::PlanPreview;
 use chrono::{DateTime, Duration, Utc};
 use futures::stream;
 use serde::Deserialize;
@@ -28,13 +28,10 @@ use tower_http::ServiceExt;
 use tower_http::services::ServeDir;
 
 use charge_system_common_model::{
-    bms::{self, Bms, SoC},
-    meter_value::MeterValueSelection,
-    model::{EventLogEntry, Ts},
-    notification::{ChargeStatus, Notification},
-    plan::{AppliedChargingPlan, ChargingPlan},
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Notification, SoC,
+    Ts, bms,
 };
-use charge_system_web_model::model::{MAX_EVENTS, MAX_METER_VALUES, ServerState};
+use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METER_VALUES, ServerState};
 
 // Relative to the CWD when run via `cd crates/web_mock && cargo run`.
 const STATIC_DIR: &str = "../../static";

@@ -1,8 +1,8 @@
 use anyhow::Context;
-use charge_system_common_model::notification::{
-    ChargeStatus, ChargeSystemConnectionState, Notification,
+use charge_system_common_model::{
+    ChargingPlan, MeterValueSelection,
+    notification::{ChargeStatus, ChargeSystemConnectionState, Notification},
 };
-use charge_system_common_model::{meter_value::MeterValueSelection, plan::ChargingPlan};
 use chrono::Utc;
 use log::*;
 use ocpp_rs::{

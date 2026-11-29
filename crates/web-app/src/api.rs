@@ -4,13 +4,9 @@
 //! JSON strings — the mirror of the server's `Notification::to_sse_data`.
 
 use charge_system_common_model::{
-    bms::Bms,
-    meter_value::MeterValueSelection,
-    model::{EventLogEntry, Ts},
-    notification::{ChargeStatus, Notification},
-    plan::{AppliedChargingPlan, ChargingPlan},
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Notification, Ts,
 };
-use charge_system_web_model::model::ServerState;
+use charge_system_web_model::{EventLogEntry, ServerState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;

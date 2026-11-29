@@ -1,13 +1,12 @@
 //! local clients (the external OLED status app).
 //!
 //! These types are serialized to JSON and written to [`UNIX_SOCKET_PATH`] by
-//! the server's `UnixSocketNotifier`. The OLED app is a client of that socket —
-//! it does not speak OCPP — so the exact enum shapes here are the API the
-//! OLED app deserializes. Keep them stable.
+//! the server's `UnixSocketNotifier`.
+
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::bms::Bms;
 use crate::meter_value::MeterValueSelection;
-use crate::model::Ts;
 use crate::plan::AppliedChargingPlan;
 
 pub const UNIX_SOCKET_PATH: &str = "/run/charge_system/socket";
@@ -85,4 +84,70 @@ pub enum ChargeSystemConnectionState {
     MissedHeartbeat,
     ServerDisconnected,
     Error,
+}
+/// A timestamp on the wire, as **milliseconds since the Unix epoch**.
+///
+/// We store/serialize epoch millis (not ISO-8601 strings) for two reasons:
+///   1. it is the only time representation that can cross the `wasm-bindgen`
+///      boundary (chrono types cannot), so the Rust frontend shares this exact
+///      type with the server;
+///   2. it is far smaller on the wire than an ISO string, which matters for the
+///      per-sample SSE stream and the unix-socket notification stream.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct Ts(pub i64);
+
+impl Ts {
+    pub const fn from_utc(ts: DateTime<Utc>) -> Self {
+        Self(ts.timestamp_millis())
+    }
+
+    pub fn to_utc(self) -> DateTime<Utc> {
+        // Values read from the wire are untrusted: clamp out-of-range millis
+        // to chrono's representable range instead of panicking (a corrupt
+        // payload used to kill the process via `expect`).
+        DateTime::from_timestamp_millis(self.0.clamp(
+            DateTime::<Utc>::MIN_UTC.timestamp_millis(),
+            DateTime::<Utc>::MAX_UTC.timestamp_millis(),
+        ))
+        .expect("clamped value is representable")
+    }
+}
+
+impl From<DateTime<Utc>> for Ts {
+    fn from(ts: DateTime<Utc>) -> Self {
+        Self::from_utc(ts)
+    }
+}
+
+impl From<Ts> for DateTime<Utc> {
+    fn from(ts: Ts) -> Self {
+        ts.to_utc()
+    }
+}
+
+impl std::ops::Add<TimeDelta> for Ts {
+    type Output = Ts;
+    fn add(self, rhs: TimeDelta) -> Self::Output {
+        // Saturate instead of wrapping on overflow.
+        Ts(self.0.saturating_add(rhs.num_milliseconds()))
+    }
+}
+
+impl std::ops::Sub for Ts {
+    type Output = TimeDelta;
+    fn sub(self, rhs: Ts) -> Self::Output {
+        TimeDelta::milliseconds(self.0 - rhs.0)
+    }
 }

@@ -5,12 +5,7 @@ use std::rc::Rc;
 
 use chrono::Utc;
 
-use charge_system_common_model::{
-    bms::{self, SoC},
-    model::Ts,
-    notification::ChargeStatus,
-    plan::{ChargingPlan, PlanKind, PlanPreview},
-};
+use charge_system_common_model::{ChargeStatus, ChargingPlan, PlanKind, PlanPreview, SoC, Ts, bms};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlButtonElement, HtmlInputElement};

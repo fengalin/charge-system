@@ -9,17 +9,16 @@ use std::fmt::{self, Write};
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Local, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use crate::{
     bms::{self, Bms, BmsError},
-    model::Ts,
+    notification::Ts,
 };
 
 /// One consecutive block of a charging plan. Periods with `power_limit == 0`
 /// (W) are intentional gaps (future TOU pause behaviour).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChargingPeriod {
     pub start: Ts,
     pub duration_s: u64,
@@ -41,7 +40,7 @@ impl fmt::Display for ChargingPeriod {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlanKind {
     /// Must reach the target SoC by `deadline`.
     Deadline,
@@ -304,7 +303,7 @@ pub enum ChargingPlanError {
 /// [`crate::Notification::ChargingPlan`] and what the server reports as the
 /// plan in effect (`ServerState`); shared by the server, the WASM web front
 /// end and the OLED status app.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppliedChargingPlan {
     pub plan: ChargingPlan,
     /// The computed schedule (empty when the plan has no schedule).
@@ -328,7 +327,7 @@ impl AppliedChargingPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PlanState {
     Active,
     Completed,
@@ -337,7 +336,7 @@ pub enum PlanState {
 
 /// The computed preview of a plan; applying the plan stores these periods
 /// verbatim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanPreview {
     pub energy_needed: u32,
     pub soc_delta: f32,

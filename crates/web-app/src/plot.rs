@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, MouseEvent, PointerEvent};
 
-use charge_system_common_model::meter_value::MeterValueSelection;
+use charge_system_common_model::MeterValueSelection;
 
 use super::dom;
 use super::state;
@@ -909,7 +909,7 @@ impl MetricDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::model::Ts;
+    use charge_system_common_model::Ts;
     use web_sys::Element;
 
     fn sample(t: i64) -> MeterValueSelection {

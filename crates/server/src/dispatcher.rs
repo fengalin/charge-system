@@ -13,8 +13,8 @@ use tracing::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use charge_system_common_model::bms::Bms;
-use charge_system_common_model::notification::{ChargeSystemConnectionState, Notification};
+use charge_system_common_model::Bms;
+use charge_system_common_model::{Notification, notification::ChargeSystemConnectionState};
 
 use crate::{CommandToChargingPoint, Evse, OcppInterface, args};
 
