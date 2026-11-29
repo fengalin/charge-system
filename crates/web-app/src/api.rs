@@ -204,9 +204,7 @@ pub fn connect_stream(h: StreamHandlers) -> Result<EventSource, String> {
         let on_open = on_open.clone();
         move |_e| {
             super::state::set_link(super::state::Link::Up);
-            // No periodic tick re-renders: show the green dot immediately,
-            // without waiting for the catch-up refresh to land.
-            super::ui::render::render_header();
+            super::ui::render::render();
             (on_open)();
         }
     });
