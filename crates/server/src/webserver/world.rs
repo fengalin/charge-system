@@ -3,14 +3,10 @@ use std::collections::VecDeque;
 use chrono::{DateTime, Utc};
 
 use charge_system_common_model::{
-    bms::Bms,
-    meter_value::MeterValueSelection,
-    model::{EventLogEntry, Ts},
-    notification::ChargeStatus,
-    plan::{AppliedChargingPlan, ChargingPlan},
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Ts,
 };
 
-use charge_system_web_model::model::{MAX_EVENTS, MAX_METER_VALUES, ServerState};
+use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METER_VALUES, ServerState};
 
 /// The webserver's world: everything the REST endpoints serve, recorded from
 /// the notification stream by the recording task.

@@ -8,7 +8,7 @@
 //! unix socket). The OCPP `From<ocpp_rs MeterValue>` conversion is behind the
 //! `ocpp` feature and stays out of the WASM front end.
 
-use crate::model::Ts;
+use crate::notification::Ts;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ mod tests {
 #[cfg(feature = "server")]
 pub mod ocpp_impls {
     use super::MeterValueSelection;
-    use crate::model::Ts;
+    use crate::notification::Ts;
     use ocpp_rs::v16::{data_types as v16_data_types, enums as v16_enums};
     use std::cmp;
 

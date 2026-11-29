@@ -1,12 +1,8 @@
 use js_sys::Date;
 use wasm_bindgen::JsValue;
 
-use charge_system_common_model::{
-    bms::Bms,
-    model::EventLogEntry,
-    notification::ChargeStatus,
-    plan::{AppliedChargingPlan, ChargingPlan},
-};
+use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan};
+use charge_system_web_model::EventLogEntry;
 
 use crate::ui::{plan, status_color, status_name};
 use crate::{dom, plot, state};

@@ -6,13 +6,9 @@
 //! only on boot, SSE (re)open, `resync` (server-side lag), a metrics
 //! timeframe change (metrics step only) and after user actions.
 
-use charge_system_common_model::{
-    bms::Bms,
-    meter_value::MeterValueSelection,
-    model::{EventLogEntry, Ts},
-    notification::ChargeStatus,
-    plan::AppliedChargingPlan,
-};
+use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, MeterValueSelection, Ts};
+use charge_system_web_model::EventLogEntry;
+
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 

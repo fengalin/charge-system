@@ -1,4 +1,4 @@
-use charge_system_common_model::bms::Bms;
+use charge_system_common_model::Bms;
 
 #[derive(Debug, clap::Parser)]
 #[command(version, about = "Runs an OCPP server")]

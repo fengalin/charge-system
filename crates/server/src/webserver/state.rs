@@ -5,11 +5,8 @@ use std::sync::Arc;
 use log::{debug, warn};
 use tokio::sync::{Mutex, broadcast};
 
-use charge_system_common_model::{
-    bms::{self, Bms},
-    model::EventLogEntry,
-    notification::Notification,
-};
+use charge_system_common_model::{Bms, Notification, bms};
+use charge_system_web_model::EventLogEntry;
 
 use crate::CommandSender;
 

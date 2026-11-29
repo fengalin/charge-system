@@ -2,7 +2,7 @@ use clap::Parser;
 use log::*;
 use tokio::sync::{broadcast, mpsc};
 
-use charge_system_common_model::bms::Bms;
+use charge_system_common_model::Bms;
 
 mod args;
 use args::Args;

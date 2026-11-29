@@ -5,7 +5,7 @@ use log::*;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use charge_system_common_model::notification::Notification;
+use charge_system_common_model::Notification;
 
 use crate::{CommandSender, args};
 

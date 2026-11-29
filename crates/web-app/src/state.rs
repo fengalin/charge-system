@@ -7,8 +7,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use charge_system_common_model::{meter_value::MeterValueSelection, model::EventLogEntry};
-use charge_system_web_model::model::{MAX_EVENTS, ServerState};
+use charge_system_common_model::MeterValueSelection;
+use charge_system_web_model::{EventLogEntry, MAX_EVENTS, ServerState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
@@ -402,7 +402,7 @@ pub fn from_iso(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::notification::ChargeStatus;
+    use charge_system_common_model::ChargeStatus;
 
     #[test]
     fn dur_formats() {
@@ -443,7 +443,7 @@ mod tests {
 
     fn entry(ts: i64, status: ChargeStatus) -> EventLogEntry {
         EventLogEntry {
-            ts: charge_system_common_model::model::Ts(ts),
+            ts: charge_system_common_model::Ts(ts),
             status,
         }
     }

@@ -512,7 +512,7 @@ impl<'a> From<&'a ChargingSessionState> for ChargeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::bms;
+    use charge_system_common_model::bms::DEFAULT_CAPACITY;
 
     const INITIAL_ENERGY: u64 = 100;
     const MAX_ADDED_ENERGY_FIRST_PERIOD: u64 = 25;
@@ -535,10 +535,9 @@ mod tests {
     fn session_with_soc_and_target() {
         let start_time = Utc::now();
         let initial_soc = 0.3;
-        let target =
-            initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let target = initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let mut bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_soc(initial_soc)
             .target_soc(target)
             .build();
@@ -564,7 +563,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::AbsoluteTargetNotReached {
-                soc: initial_soc + 10.0 / bms::DEFAULT_CAPACITY as f32,
+                soc: initial_soc + 10.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -589,7 +588,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::AbsoluteTargetNotReached {
-                soc: initial_soc + 20.0 / bms::DEFAULT_CAPACITY as f32,
+                soc: initial_soc + 20.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -623,8 +622,7 @@ mod tests {
         assert!(soc_progress.is_complete());
         assert_eq!(
             SoCProgress::AbsoluteTargetReached {
-                soc: initial_soc
-                    + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32,
+                soc: initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -647,11 +645,9 @@ mod tests {
 
     fn session_unknown_initial_soc() {
         let start_time = Utc::now();
-        let target = MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let target = MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
-            .target_soc(target)
-            .build();
+        let mut bms = Bms::builder(DEFAULT_CAPACITY).target_soc(target).build();
         let tid = 11;
         let mut cs = ChargingSession::new(&mut bms, start_time, tid, INITIAL_ENERGY);
         assert_eq!(tid, cs.transaction_id());
@@ -670,7 +666,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::RelativeTargetNotReached {
-                rel_soc: 10.0 / bms::DEFAULT_CAPACITY as f32,
+                rel_soc: 10.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -686,7 +682,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::RelativeTargetNotReached {
-                rel_soc: 20.0 / bms::DEFAULT_CAPACITY as f32,
+                rel_soc: 20.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -714,7 +710,7 @@ mod tests {
         assert!(soc_progress.is_complete());
         assert_eq!(
             SoCProgress::RelativeCapReached {
-                rel_soc: MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32,
+                rel_soc: MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32,
                 cap: target,
             },
             soc_progress,
@@ -738,7 +734,7 @@ mod tests {
     fn session_unknown_initial_soc_no_target() {
         let start_time = Utc::now();
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY).build();
+        let mut bms = Bms::builder(DEFAULT_CAPACITY).build();
         let tid = 14;
         let mut cs = ChargingSession::new(&mut bms, start_time, tid, INITIAL_ENERGY);
         assert_eq!(tid, cs.transaction_id());
@@ -748,7 +744,7 @@ mod tests {
 
         assert_eq!(None, bms.initial_soc());
         assert_eq!(
-            SoCProgress::RelativeUncapped(10.0 / bms::DEFAULT_CAPACITY as f32),
+            SoCProgress::RelativeUncapped(10.0 / DEFAULT_CAPACITY as f32),
             cs.add_snapshot(
                 &mut bms,
                 ChargingSessionSnapshot::builder(Utc::now(), INITIAL_ENERGY + 10)
@@ -759,7 +755,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            SoCProgress::RelativeUncapped(20.0 / bms::DEFAULT_CAPACITY as f32),
+            SoCProgress::RelativeUncapped(20.0 / DEFAULT_CAPACITY as f32),
             cs.add_snapshot(
                 &mut bms,
                 ChargingSessionSnapshot::builder(Utc::now(), INITIAL_ENERGY + 20)
@@ -804,10 +800,9 @@ mod tests {
     fn multi_period_session_with_soc_and_target() {
         let start_time = Utc::now();
         let initial_soc = 0.3;
-        let target =
-            initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let target = initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let mut bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_soc(initial_soc)
             .target_soc(target)
             .build();
@@ -837,11 +832,9 @@ mod tests {
 
     fn multi_period_session_unknown_initial_soc() {
         let start_time = Utc::now();
-        let mut target = MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let mut target = MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
-            .target_soc(target)
-            .build();
+        let mut bms = Bms::builder(DEFAULT_CAPACITY).target_soc(target).build();
         let tid = 16;
         let mut cs = ChargingSession::new(&mut bms, start_time, tid, INITIAL_ENERGY);
         assert_eq!(tid, cs.transaction_id());
@@ -868,7 +861,7 @@ mod tests {
         // Simulate server going offline, then reconnecting without the session being suspended
         // not changing initial SoC and expending the SoC cap
         target += 0.01;
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let mut bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(INITIAL_ENERGY)
             .target_soc(target)
             .build();
@@ -891,7 +884,7 @@ mod tests {
         );
         assert_eq!(
             SoCProgress::RelativeTargetNotReached {
-                rel_soc: 30.0 / bms::DEFAULT_CAPACITY as f32,
+                rel_soc: 30.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -902,10 +895,9 @@ mod tests {
     /// Simulates receiving a MeterValue with active enery import
     fn missed_start_active_session_with_soc_and_target() {
         let initial_soc = 0.3;
-        let target =
-            initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let target = initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let mut bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_soc(initial_soc)
             .target_soc(target)
             .build();
@@ -932,9 +924,7 @@ mod tests {
         assert_eq!(Some(initial_soc), bms.initial_soc());
         assert_eq!(Some(target), bms.target_soc);
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
-            .target_soc(target)
-            .build();
+        let mut bms = Bms::builder(DEFAULT_CAPACITY).target_soc(target).build();
         let last_session = Database::get()
             .get_last_charging_session(&mut bms)
             .expect("can retrieve last session")
@@ -955,7 +945,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::AbsoluteTargetNotReached {
-                soc: initial_soc + 10.0 / bms::DEFAULT_CAPACITY as f32,
+                soc: initial_soc + 10.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,
@@ -971,10 +961,9 @@ mod tests {
 
     fn missed_start_suspended_session_with_soc_and_target() {
         let initial_soc = 0.3;
-        let target =
-            initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / bms::DEFAULT_CAPACITY as f32;
+        let target = initial_soc + MAX_ADDED_ENERGY_FIRST_PERIOD as f32 / DEFAULT_CAPACITY as f32;
 
-        let mut bms = Bms::builder(bms::DEFAULT_CAPACITY)
+        let mut bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_soc(initial_soc)
             .target_soc(target)
             .build();
@@ -1021,7 +1010,7 @@ mod tests {
         assert!(!soc_progress.is_complete());
         assert_eq!(
             SoCProgress::AbsoluteTargetNotReached {
-                soc: initial_soc + 10.0 / bms::DEFAULT_CAPACITY as f32,
+                soc: initial_soc + 10.0 / DEFAULT_CAPACITY as f32,
                 target,
             },
             soc_progress,

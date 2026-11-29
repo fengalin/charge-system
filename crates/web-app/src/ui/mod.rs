@@ -15,7 +15,7 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use charge_system_common_model::notification::ChargeStatus;
+use charge_system_common_model::ChargeStatus;
 
 use super::{dom, state};
 
