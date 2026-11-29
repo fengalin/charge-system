@@ -66,7 +66,7 @@ pub(crate) fn fmt_range(start_ms: i64, end_ms: i64) -> String {
     } else {
         fmt_when(end_ms)
     };
-    format!("{} → {}", fmt_when(start_ms), end)
+    format!("{} → {end}", fmt_when(start_ms))
 }
 
 fn plan_card_html(applied: &AppliedChargingPlan, bms: &Bms, remaining_id: &str) -> String {

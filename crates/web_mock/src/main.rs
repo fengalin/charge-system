@@ -529,7 +529,7 @@ async fn drive(st: AppState) {
                     });
                     w.push_sample(mv.clone());
                 }
-                let _ = tx.send(Notification::MeterValues(mv));
+                let _ = tx.send(Notification::Metrics(mv));
                 energy += 12; // ~12 Wh per sample (7 kW * 1 s / 3600 ~ 2 Wh, scaled up for visibility)
                 soc = (soc + 0.005).min(0.90);
                 i += 1;

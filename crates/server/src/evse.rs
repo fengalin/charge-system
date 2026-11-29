@@ -530,7 +530,7 @@ impl Evse {
         self.maybe_have_energy(&mv, tid);
 
         // Always notif, it adds data points in case user just connected
-        if let Err(err) = self.notif_tx.send(Notification::MeterValues(mv)) {
+        if let Err(err) = self.notif_tx.send(Notification::Metrics(mv)) {
             error!("error sending notification: {err}");
         }
     }

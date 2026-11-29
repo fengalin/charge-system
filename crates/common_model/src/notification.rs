@@ -26,7 +26,7 @@ pub enum Notification {
         ts: Ts,
         state: ChargeSystemConnectionState,
     },
-    MeterValues(MeterValueSelection),
+    Metrics(MeterValueSelection),
     /// A plan was applied on the EVSE (including the plan-less `Unlimited` and
     /// the default post-session `Blocking`, both with no periods): the
     /// requested plan + the schedule it computed.
@@ -41,7 +41,7 @@ impl Notification {
             Notification::BmsUpdate { .. } => "bms_update",
             Notification::Status { .. } => "status",
             Notification::Connection { .. } => "connection",
-            Notification::MeterValues(_) => "meter_values",
+            Notification::Metrics(_) => "metrics",
             Notification::ChargingPlan(_) => "charging_plan",
         }
     }

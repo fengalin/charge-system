@@ -4,7 +4,7 @@
 //! Steady state is fully event-driven: incoming SSE events are applied
 //! locally and rendered — they never trigger a REST fetch. A refresh runs
 //! only on boot, SSE (re)open, `resync` (server-side lag), a metrics
-//! timeframe change (samples step only) and after user actions.
+//! timeframe change (metrics step only) and after user actions.
 
 use charge_system_common_model::{
     bms::Bms,
@@ -28,7 +28,7 @@ pub(crate) enum RefreshScope {
     MetricsOnly,
 }
 
-/// Serial refresh: state → events → samples, each step applied as it lands
+/// Serial refresh: state → events → metrics, each step applied as it lands
 /// and failing independently of the others (events are retrieved even if the
 /// sample fetch fails). The latest-wins dedup keeps a boot call from
 /// doubling with the one triggered by the SSE open.
@@ -145,7 +145,7 @@ pub(crate) fn on_bms_update((ts, bms): (Ts, Bms)) {
     render();
 }
 
-pub(crate) fn on_meter_values(mv: MeterValueSelection) {
+pub(crate) fn on_metrics(mv: MeterValueSelection) {
     state::with_state(|s| {
         s.metrics.push(mv);
         // Keep the visible window anchored to the newest MeterValues so all

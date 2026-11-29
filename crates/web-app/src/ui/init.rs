@@ -12,8 +12,7 @@ use wasm_bindgen::prelude::*;
 
 use super::actions::{init_actions, init_confirm};
 use super::catchup::{
-    RefreshScope, console_error, on_bms_update, on_charging_plan, on_meter_values, on_status,
-    refresh,
+    RefreshScope, console_error, on_bms_update, on_charging_plan, on_metrics, on_status, refresh,
 };
 use super::plan::init_plan;
 use super::swipe::{init_swipe, init_wheel_tabs};
@@ -40,7 +39,7 @@ pub fn init() {
     // EventSource support the app still works off the REST catch-up alone.
     match api::connect_stream(api::StreamHandlers {
         on_bms_update: Box::new(on_bms_update),
-        on_meter_values: Box::new(on_meter_values),
+        on_metrics: Box::new(on_metrics),
         on_status: Box::new(on_status),
         on_charging_plan: Box::new(on_charging_plan),
         // A (re)connected stream: refresh everything.

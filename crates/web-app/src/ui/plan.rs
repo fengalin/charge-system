@@ -104,15 +104,16 @@ fn preset_kind(preset: &str) -> Option<PlanKind> {
 }
 
 pub(crate) fn plan_form_sync() {
-    let applied = state::with_state(|s| s.server.as_ref().map(|srv| srv.charging_plan.clone()));
-    let Some(applied) = applied else {
+    let Some(applied_plan) =
+        state::with_state(|s| s.server.as_ref().map(|srv| srv.charging_plan.plan.clone()))
+    else {
         return;
     };
 
     // Plan kind (chip + which option fields are visible).
-    set_kind_ui(kind_preset(&applied.plan));
+    set_kind_ui(kind_preset(&applied_plan));
 
-    match applied.plan {
+    match applied_plan {
         ChargingPlan::Deadline {
             mut deadline,
             power_limit,
