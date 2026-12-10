@@ -147,7 +147,38 @@ impl ChargingPlan {
         }
     }
 
-    // FIXME energy that will be added also depends on the SoC and DPM profile
+    // FIXME energy that will be added also depends DPM profile: during winter, we might get lower avg_power
+    fn duration_s(energy_needed: u32, avg_power: u32, soc: f32, target_soc: f32) -> u64 {
+        // charging gets slower as battery fills up
+        // let's consider one more hour to go from 95 to 100%,
+        // with avg power quadractic decrease as we progress toward 100%
+        // TODO adjust depending on empirical results
+        const EXTRA_SOC_THRESHOLD: f32 = 0.95;
+        const EXTRA_SOC_FULL_DELTA: f32 = 1.0 - EXTRA_SOC_THRESHOLD;
+        const EXTRA_TIME_FULL_DELTA: f32 = 60.0 * 60.0;
+
+        // baseline
+        let mut duration = energy_needed as u64 * 60 * 60 / avg_power as u64;
+
+        if target_soc > EXTRA_SOC_THRESHOLD {
+            let extra_time_norm =
+                f32::powi((target_soc - EXTRA_SOC_THRESHOLD) / EXTRA_SOC_FULL_DELTA, 2);
+
+            let extra_dur_s = EXTRA_TIME_FULL_DELTA
+                * if soc <= EXTRA_SOC_THRESHOLD {
+                    extra_time_norm
+                } else {
+                    // SoC is already further from EXTRA_TIME_THRESHOLD => remove that duration
+                    extra_time_norm
+                        - f32::powi((soc - EXTRA_SOC_THRESHOLD) / EXTRA_SOC_FULL_DELTA, 2)
+                };
+
+            duration += extra_dur_s as u64;
+        }
+
+        duration
+    }
+
     pub fn remaining(
         &self,
         // FIXME need to provide a way to indicate the ts of the last known BMS update
@@ -171,8 +202,20 @@ impl ChargingPlan {
             };
 
             // unlimited but we could compute the energy to add from the configured BMS
-            let duration =
-                Duration::seconds((energy as u64 * 60 * 60 / bms::MAX_AVAILABLE_POWER as u64) as _);
+            let raw_soc = bms
+                .current_soc()
+                .absolute()
+                .expect("checked by remaining_energy_to_add");
+            let target_soc = bms
+                .target_soc()
+                .expect("checked by remaining_energy_to_add");
+
+            let duration = Duration::seconds(Self::duration_s(
+                energy,
+                bms::MAX_AVAILABLE_POWER,
+                raw_soc,
+                target_soc,
+            ) as _);
 
             return Some(RemainingDurationEnergy { duration, energy });
         }
@@ -383,12 +426,17 @@ impl PlanPreview {
                 }
 
                 let avg_power = power_limit - bms::STATIC_LOSS;
-                let duration_s = energy_needed as u64 * 60 * 60 / avg_power as u64;
-
                 let raw_abs_cur_soc = bms
                     .current_soc()
                     .absolute()
                     .expect("energy needed could be computed");
+
+                let duration_s = ChargingPlan::duration_s(
+                    energy_needed,
+                    avg_power,
+                    raw_abs_cur_soc,
+                    *target_soc,
+                );
 
                 match plan {
                     Asap { .. } => PlanPreview {
@@ -620,5 +668,36 @@ mod tests {
         )
         .unwrap();
         assert!(p.is_none());
+    }
+
+    #[test]
+    fn high_soc_extra_duration() {
+        let duration_90_95 = ChargingPlan::duration_s(
+            (bms::DEFAULT_CAPACITY as f64 * 0.05) as _,
+            bms::MAX_AVAILABLE_POWER,
+            0.90,
+            0.95,
+        );
+
+        let duration_95_100 = ChargingPlan::duration_s(
+            (bms::DEFAULT_CAPACITY as f64 * 0.05) as _,
+            bms::MAX_AVAILABLE_POWER,
+            0.95,
+            1.0,
+        );
+
+        // 95 to 100% takes 1 hour more than 90 to 95%
+        assert_eq!(duration_90_95, duration_95_100 - 60 * 60);
+
+        let duration_98_100 = ChargingPlan::duration_s(
+            (bms::DEFAULT_CAPACITY as f64 * 0.02) as _,
+            bms::MAX_AVAILABLE_POWER,
+            0.98,
+            1.0,
+        );
+
+        // 98 to 100% takes less than 95 to 100% but more than half an hour
+        assert!(duration_98_100 < duration_95_100);
+        assert!(duration_98_100 > 30 * 60);
     }
 }
