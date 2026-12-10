@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ocpp_rs::v16::{call, enums::*};
 use tokio::sync::broadcast;
-use tracing::*;
+use tracing::{error, info, trace, warn};
 
 use std::collections::VecDeque;
 
@@ -147,9 +147,8 @@ impl Evse {
             // Any other plan whose schedule couldn't be computed must NOT leave
             // the CP unrestricted: install the default (Blocking) plan instead.
             Err(err) => {
-                warn!(
-                    "## error computing charging schedule for {charging_plan:?}; \
-                    applying the default (blocking) plan: {err}"
+                warn!(%err, ?charging_plan,
+                    "## error computing charging schedule => applying blocking plan"
                 );
                 self.charging_schedule = ChargingSchedule::new_blocking_active();
                 self.commit_charging_schedule();
@@ -197,7 +196,7 @@ impl Evse {
     /// notification consumers.
     fn notify_charging_plan(&self, applied: AppliedChargingPlan) {
         if let Err(err) = self.notif_tx.send(Notification::ChargingPlan(applied)) {
-            error!("error broadcasting charging plan notification: {err}");
+            error!(%err, "error broadcasting charging plan notification");
         }
         self.notif_session_progress(Utc::now());
     }
@@ -217,17 +216,14 @@ impl Evse {
         };
 
         if !accepted {
-            error!(
-                "## transaction with id: {} NOT stopped",
-                cs.transaction_id()
-            );
+            error!(tid = cs.transaction_id(), "## transaction NOT stopped");
             return;
         }
 
         let energy = self.energy_tracker.current();
         info!(
-            "## transaction with id: {} stopped, last known energy: {:.3} kWh",
-            cs.transaction_id(),
+            tid = cs.transaction_id(),
+            "## transaction stopped, last known energy: {:.3} kWh",
             energy.map_or(f64::NAN, |e| e as f64 / 1_000.0),
         );
         cs.stop(
@@ -256,7 +252,7 @@ impl Evse {
             );
 
             if !matches!(status.error_code, ChargePointErrorCode::NoError) {
-                warn!("{connector_log}, {:?}", status.error_code);
+                warn!(error_code = ?status.error_code, "{connector_log}");
             } else {
                 let connector_ok_log = format!(
                     "{connector_log}{}",
@@ -478,12 +474,11 @@ impl Evse {
             let cur_transaction_id = cs.transaction_id();
             if cur_transaction_id == stop.transaction_id {
                 info!(
-                    "## transaction with id: {} stopped, timestamp: {}, \
-                    meter stop: {:.3} kWh, reason: {:?}",
-                    stop.transaction_id,
-                    stop.timestamp.inner().with_timezone(&chrono::Local),
+                    tid = stop.transaction_id,
+                    reason = ?stop.reason,
+                    ts = %stop.timestamp.inner().with_timezone(&chrono::Local),
+                    "## transaction stopped, meter stop: {:.3} kWh",
                     stop.meter_stop as f64 / 1_000.0,
-                    stop.reason
                 );
                 cs.stop(
                     &mut self.bms,
@@ -493,12 +488,12 @@ impl Evse {
                 )
             } else {
                 warn!(
-                    "## transaction with id: {} stopped (expected {cur_transaction_id}), \
-                    timestamp: {}, meter stop: {:.3} kWh, reason: {:?}",
-                    stop.transaction_id,
-                    stop.timestamp.inner().with_timezone(&chrono::Local),
+                    tid = stop.transaction_id,
+                    expected_tid = cur_transaction_id,
+                    reason = ?stop.reason,
+                    ts = %stop.timestamp.inner().with_timezone(&chrono::Local),
+                    "## unexpected transaction stop, meter stop: {:.3} kWh",
                     stop.meter_stop as f64 / 1_000.0,
-                    stop.reason
                 );
                 self.have_transaction_id(stop.transaction_id);
                 cs.stop(
@@ -512,12 +507,11 @@ impl Evse {
             }
         } else {
             warn!(
-                "## transaction with id: {} stopped (unexpected), \
-                timestamp: {}, meter stop: {:.3} kWh, reason: {:?}",
-                stop.transaction_id,
-                stop.timestamp.inner().with_timezone(&chrono::Local),
+                tid = stop.transaction_id,
+                reason = ?stop.reason,
+                ts = %stop.timestamp.inner().with_timezone(&chrono::Local),
+                "## unexpected transaction stop, meter stop: {:.3} kWh",
                 stop.meter_stop as f64 / 1_000.0,
-                stop.reason
             );
             self.have_transaction_id(stop.transaction_id);
             ChargingSession::save_missing_stopped_session(
@@ -540,16 +534,16 @@ impl Evse {
         self.meter_value_observer.consolidate(&mut mv);
 
         if self.meter_value_observer.pertinent_to_user(&mv) {
-            info!(">> MeterValues {mv}");
+            info!(%mv, ">> MeterValues");
         } else {
-            trace!(">> MeterValues {mv:?}");
+            trace!(?mv, ">> MeterValues");
         }
 
         self.maybe_have_energy(&mv, tid);
 
         // Always notif, it adds data points in case user just connected
         if let Err(err) = self.notif_tx.send(Notification::Metrics(mv)) {
-            error!("error sending notification: {err}");
+            error!(%err, "error sending notification");
         }
     }
 
@@ -702,10 +696,10 @@ impl Evse {
                 .is_some_and(|last_dpm| *last_dpm != dpm_data)
             || self.last_dpm.is_none()
         {
-            info!(">> DPM data {dpm_data}");
+            info!(%dpm_data, ">> DPM data");
             self.last_dpm = Some(dpm_data);
         } else {
-            trace!(">> DPM data {dpm_data:?}");
+            trace!(?dpm_data, ">> DPM data");
         }
     }
 
@@ -732,12 +726,12 @@ impl Evse {
     }
 
     fn notif_state(&self, ts: DateTime<Utc>, status: notification::ChargeStatus) {
-        trace!("notifiying {status:?}");
+        trace!(?status, "notifiying");
         if let Err(err) = self.notif_tx.send(Notification::Status {
             ts: ts.into(),
             status,
         }) {
-            error!("error sending notification: {err}");
+            error!(%err, "error sending notification");
         }
     }
 
