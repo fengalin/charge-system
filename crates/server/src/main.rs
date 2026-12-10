@@ -1,5 +1,6 @@
 use clap::Parser;
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{error, info, warn};
 
 use charge_system_common_model::Bms;
@@ -51,6 +52,9 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let bms = Bms::from(&args);
 
+    let token = CancellationToken::new();
+    let tracker = TaskTracker::new();
+
     // The shared notification channel fans out to the unix-socket notifier,
     // the web server (recording task + one SSE subscriber per connection) and
     // dispatcher/evse senders; each subscriber gets its own 64-slot window,
@@ -69,23 +73,17 @@ async fn main() -> anyhow::Result<()> {
 
     info!("starting the server");
 
-    let (stop_tx, stop_rx) = broadcast::channel(8);
-
-    let unix_socket_notif_hdl = unix_socket_notif
+    unix_socket_notif
         .take()
-        .map(|unix_socket_notif| tokio::spawn(unix_socket_notif.into_task(stop_rx)));
-    let webserver_hdl = tokio::spawn(webserver.into_task(stop_tx.subscribe()));
-    let dispatcher_hdl = tokio::spawn(dispatcher.into_task(stop_tx.subscribe()));
+        .map(|unix_socket_notif| tracker.spawn(unix_socket_notif.into_task(token.clone())));
+    tracker.spawn(webserver.into_task(token.clone()));
+    tracker.spawn(dispatcher.into_task(token.clone()));
 
     let _ = tokio::signal::ctrl_c().await;
     warn!("shutting down due to SIGINT");
-    let _ = stop_tx.send(());
-
-    if let Some(unix_socket_notif_hdl) = unix_socket_notif_hdl {
-        let _ = unix_socket_notif_hdl.await;
-    }
-    let _ = webserver_hdl.await;
-    let _ = dispatcher_hdl.await;
+    let _ = token.cancel();
+    tracker.close();
+    tracker.wait().await;
 
     Ok(())
 }

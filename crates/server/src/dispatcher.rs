@@ -8,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite as ts};
+use tokio_util::sync::CancellationToken;
 use tracing::*;
 
 use std::collections::VecDeque;
@@ -73,10 +74,10 @@ impl Dispatcher {
         })
     }
 
-    pub async fn into_task(mut self, mut stop_rx: broadcast::Receiver<()>) {
+    pub async fn into_task(mut self, token: CancellationToken) {
         tokio::select! {
             biased;
-            _  = stop_rx.recv() => {
+            _  = token.cancelled() => {
                 info!("shutting down due to stop request");
             }
             _ = self.accept() => (),

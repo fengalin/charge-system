@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use charge_system_common_model::Notification;
@@ -49,7 +50,7 @@ impl Webserver {
         })
     }
 
-    pub async fn into_task(self, mut stop_rx: broadcast::Receiver<()>) {
+    pub async fn into_task(self, token: CancellationToken) {
         let appstate = AppState::new(self.cmd_tx, self.notif_tx);
 
         // The recording task is the sole writer of `world`; SSE clients
@@ -59,7 +60,7 @@ impl Webserver {
 
         tokio::select! {
             biased;
-            _  = stop_rx.recv() => {
+            _  = token.cancelled() => {
                 info!("shutting down due to stop request");
             }
             serve_res = axum::serve(self.listener, api::router(appstate)) => {
