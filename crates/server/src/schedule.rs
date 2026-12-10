@@ -946,6 +946,7 @@ mod tests {
 
         let bms = Bms::builder(DEFAULT_CAPACITY)
             .initial_energy(1000)
+            .current_energy(1000)
             .initial_soc(0.20)
             .target_soc(0.55)
             .build();
