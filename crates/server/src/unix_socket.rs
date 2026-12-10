@@ -3,6 +3,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use std::path::Path;
@@ -33,10 +34,10 @@ impl UnixSocketNotifier {
         Ok(UnixSocketNotifier { listener, notif_rx })
     }
 
-    pub async fn into_task(mut self, mut stop_rx: broadcast::Receiver<()>) {
+    pub async fn into_task(mut self, token: CancellationToken) {
         tokio::select! {
             biased;
-            _  = stop_rx.recv() => {
+            _  = token.cancelled() => {
                 info!("shutting down due to stop request");
             }
             _ = self.accept() => (),
