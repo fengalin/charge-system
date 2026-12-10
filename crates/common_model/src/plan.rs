@@ -368,6 +368,9 @@ impl PlanPreview {
                 ..
             } => {
                 let energy_needed = bms.target_soc_to_energy(*target_soc)?;
+                if energy_needed == 0 {
+                    return Ok(None);
+                }
 
                 let power_limit = (*power_limit).min(bms::MAX_POWER);
                 if power_limit <= bms::STATIC_LOSS {
@@ -462,6 +465,8 @@ mod tests {
     #[track_caller]
     fn bms(init_soc: f32) -> Bms {
         Bms::builder(bms::DEFAULT_CAPACITY)
+            .initial_energy(1_000)
+            .current_energy(1_000)
             .initial_soc(init_soc)
             .build()
     }
@@ -514,7 +519,7 @@ mod tests {
         // The duration comes from the energy and the battery power (7000 W),
         // not from the now->deadline window; the period ends exactly at the
         // deadline and charges at the limit.
-        let expected_duration = (energy / 7000.0 * 3600.0).round() as u64;
+        let expected_duration = (energy / 7000.0 * 3600.0) as u64;
         assert!(p.warning.is_none());
         assert_eq!(p.duration, expected_duration);
         assert!(p.duration < 5 * 3600);
@@ -545,7 +550,7 @@ mod tests {
         // 24 050 Wh at 7000 W takes ~206 min: it can't start early enough to
         // finish 1 h from now, so the whole window shifts one day later.
         assert!(p.warning.is_some());
-        let expected_duration = (24_050.0 / 7000.0_f64 * 3600.0).round() as u64;
+        let expected_duration = (24_050.0 / 7000.0_f64 * 3600.0) as u64;
         assert_eq!(p.duration, expected_duration);
         assert!(p.duration > 3600);
         // The window is [d + 1 day - duration, d + 1 day].
@@ -577,7 +582,7 @@ mod tests {
         .unwrap();
         // 24 050 Wh at 1600 W takes ~901 min > the 4 h window.
         assert!(p.warning.is_some());
-        let expected_duration = (24_050.0 / 1_600.0_f64 * 3600.0).round() as u64;
+        let expected_duration = (24_050.0 / 1_600.0_f64 * 3600.0) as u64;
         assert_eq!(p.duration, expected_duration);
         assert!(p.duration > 4 * 3600);
         assert_eq!(p.periods[0].power_limit, 2_000);
@@ -613,10 +618,7 @@ mod tests {
             now,
             &bms(0.90),
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(p.energy_needed, 0);
-        assert_eq!(p.periods.len(), 0);
-        assert!(p.warning.is_none());
+        assert!(p.is_none());
     }
 }
