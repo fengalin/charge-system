@@ -16,7 +16,13 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Build
+    - name: Build server
       run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+    - name: Build web-app tests
+      run: cargo build --verbose -p charge-system-web-app
+    - name: Run server tests
+      run: cargo test --verbose -p charge-system-server
+    - name: Run common-model tests
+      run: cargo test --verbose -p charge-system-common-model
+    - name: Run web-app tests
+      run: cargo test --verbose -p charge-system-web-app

@@ -251,6 +251,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "charge-system-web-app"
+version = "0.1.0"
+dependencies = [
+ "charge-system-common-model",
+ "charge-system-web-model",
+ "chrono",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+]
+
+[[package]]
 name = "charge-system-web-mock"
 version = "0.1.0"
 dependencies = [
@@ -1583,22 +1599,6 @@ name = "wasm-bindgen-test-shared"
 version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ab365ce29ba0232367502b2894556ae77a9c214d33dbf453fdba7f586905918"
-
-[[package]]
-name = "web-app"
-version = "0.1.0"
-dependencies = [
- "charge-system-common-model",
- "charge-system-web-model",
- "chrono",
- "js-sys",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-test",
- "web-sys",
-]
 
 [[package]]
 name = "web-sys"
