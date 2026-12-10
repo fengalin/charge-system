@@ -1,6 +1,6 @@
 use clap::Parser;
-use log::*;
 use tokio::sync::{broadcast, mpsc};
+use tracing::{error, info, warn};
 
 use charge_system_common_model::Bms;
 
@@ -62,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     // broadcasts a startup BmsUpdate during construction and a broadcast only
     // buffers for receivers that already exist.
     let mut unix_socket_notif = UnixSocketNotifier::new(notif_tx.subscribe())
-        .inspect_err(|err| error!("failed to create unix socket notifier: {err}"))
+        .inspect_err(|err| error!(%err, "failed to create unix socket notifier"))
         .ok();
     let webserver = Webserver::new(&args, notif_tx.clone(), CommandSender::new(cmd_tx)).await?;
     let dispatcher = Dispatcher::new(bms, &args, notif_tx, cmd_rx).await?;

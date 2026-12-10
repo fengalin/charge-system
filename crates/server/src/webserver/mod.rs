@@ -1,9 +1,9 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use anyhow::Context;
-use log::*;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tracing::{info, warn};
 
 use charge_system_common_model::Notification;
 
@@ -35,7 +35,7 @@ impl Webserver {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding to {addr}"))?;
-        info!("Listening on: {addr}");
+        info!(%addr, "Listening");
 
         // subscribe right now so we don't miss the initial notifications
         // even if they are sent before we start polling
@@ -64,7 +64,7 @@ impl Webserver {
             }
             serve_res = axum::serve(self.listener, api::router(appstate)) => {
                 if let Err(err) = serve_res {
-                    warn!("error serving webapp: {err}");
+                    warn!(%err, "error serving webapp");
                 }
             }
         }

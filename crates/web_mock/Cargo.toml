@@ -16,7 +16,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", features = ["macros"] }
+axum.workspace = true
 charge-system-common-model.workspace = true
 charge-system-web-model.workspace = true
 chrono.workspace = true

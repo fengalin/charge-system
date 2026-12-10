@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use log::{debug, warn};
 use tokio::sync::{Mutex, broadcast};
+use tracing::{debug, warn};
 
 use charge_system_common_model::{Bms, Notification, bms};
 use charge_system_web_model::EventLogEntry;
@@ -44,7 +44,7 @@ impl AppState {
         loop {
             match notif_rx.recv().await {
                 Ok(notif) => {
-                    debug!("notif {notif:?}");
+                    debug!(?notif);
                     self.record(notif).await;
                 }
                 // A lag just means a few events were skipped: clients resync from

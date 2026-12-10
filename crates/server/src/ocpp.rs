@@ -4,7 +4,6 @@ use charge_system_common_model::{
     notification::{ChargeStatus, ChargeSystemConnectionState, Notification},
 };
 use chrono::Utc;
-use log::*;
 use ocpp_rs::{
     datetime::DateTimeWrapper,
     v16::{
@@ -20,6 +19,7 @@ use ocpp_rs::{
     },
 };
 use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, error, info, trace};
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -59,14 +59,14 @@ impl OcppInterface {
         // FIXME for every early return, we should enqueue an error Message
 
         let Ok(msg) = parse::deserialize_to_message(msg) else {
-            error!("Failed to deserialize message: {msg}");
+            error!(msg, "Failed to deserialize");
             self.notif_error();
             return None;
         };
         match msg {
             Message::Call(call) => {
                 if let Err(err) = self.handle_incoming_call(evse, call) {
-                    error!("error handling incoming call: {err}");
+                    error!(%err, "error handling incoming call");
                     self.notif_error();
                     return None;
                 }
@@ -75,7 +75,7 @@ impl OcppInterface {
                     match parse::serialize_message(&pending_response) {
                         Ok(response) => return Some(response),
                         Err(err) => {
-                            error!("Failed to serialize response: {err}, {pending_response:?}");
+                            error!(%err, ?pending_response, "Failed to serialize response");
                             self.notif_error();
                         }
                     }
@@ -83,7 +83,7 @@ impl OcppInterface {
             }
             Message::CallResult(call_result) => self.handle_incoming_call_result(evse, call_result),
             Message::CallError(err) => {
-                error!("{err:?}");
+                error!(?err);
                 self.notif_error();
             }
         }
@@ -102,7 +102,7 @@ impl OcppInterface {
     }
 
     fn handle_incoming_call(&mut self, evse: &mut Evse, call: Call) -> anyhow::Result<()> {
-        trace!(">> incoming {call:?}");
+        trace!(?call, ">> incoming");
 
         match call.payload {
             Action::StatusNotification(status) => {
@@ -144,9 +144,8 @@ impl OcppInterface {
                     .map(MeterValueSelection::from)
                     .collect();
 
-                // FIXME check if we need to handle possibly multiple items
                 if meter_val_selection.len() > 1 {
-                    info!(">> MeterValues {meter_val_selection:?}");
+                    info!(?meter_val_selection, ">> MeterValues");
                 }
 
                 if let Some(mv) = meter_val_selection.pop() {
@@ -162,9 +161,8 @@ impl OcppInterface {
                         continue;
                     };
 
-                    // FIXME check if we need to handle possibly multiple items
                     if dpm_data_set.len() > 1 {
-                        info!(">> DPM data set {dpm_data_set:?}");
+                        info!(?dpm_data_set, ">> DPM data set");
                     }
 
                     if let Some(dpm_data) = dpm_data_set.pop() {
@@ -182,12 +180,12 @@ impl OcppInterface {
                 );
             }
             Action::Heartbeat(heartbeat) => {
-                debug!(">> incoming {heartbeat:?}");
+                debug!(?heartbeat, ">> incoming");
                 if let Err(err) = self.notif_tx.send(Notification::Connection {
                     ts: chrono::Utc::now().into(),
                     state: ChargeSystemConnectionState::Heartbeat,
                 }) {
-                    error!("error sending notification: {err}");
+                    error!(%err, "error sending notification");
                 }
                 self.prepare_response(
                     heartbeat,
@@ -198,7 +196,7 @@ impl OcppInterface {
                 );
             }
             Action::BootNotification(boot_notif) => {
-                info!(">> incoming {boot_notif:?}");
+                info!(?boot_notif, ">> incoming");
                 self.prepare_response(
                     boot_notif,
                     call.unique_id,
@@ -211,15 +209,14 @@ impl OcppInterface {
             }
             Action::SecurityEventNotification(sec_evt_notif) => {
                 if sec_evt_notif.event_type == "SettingSystemTime" {
-                    trace!(">> incoming {sec_evt_notif:?}");
+                    trace!(?sec_evt_notif, ">> incoming");
                 } else {
-                    info!(">> incoming {sec_evt_notif:?}");
+                    info!(?sec_evt_notif, ">> incoming");
                 }
                 self.prepare_response(sec_evt_notif, call.unique_id, call_result::EmptyResponse {});
             }
             Action::Authorize(authorize) => {
-                // FIXME is this even sent with this charging point?
-                info!(">> incoming {authorize:?}");
+                info!(?authorize, ">> incoming");
                 self.prepare_response(
                     authorize,
                     call.unique_id,
@@ -233,7 +230,7 @@ impl OcppInterface {
                 );
             }
             _ => {
-                error!(">> unhandled incoming {call:?}");
+                error!(?call, ">> unhandled incoming");
             }
         };
 
@@ -241,7 +238,7 @@ impl OcppInterface {
     }
 
     fn handle_incoming_call_result(&mut self, evse: &mut Evse, call_result: CallResultRaw) {
-        debug!(">> incoming {call_result:?}");
+        debug!(?call_result, ">> incoming");
 
         match self
             .call_response_tracker
@@ -255,14 +252,14 @@ impl OcppInterface {
                 if result.payload.status == v16::enums::ClearChargingProfileStatus::Accepted {
                     info!(">> clear charging profile accepted");
                 } else {
-                    error!(">> clear charging profile: {:?}", result.payload.status);
+                    error!(status = ?result.payload.status, ">> clear charging profile");
                 }
             }
             Ok(TypedCallResult::SetChargingProfile(result)) => {
                 if result.payload.status == v16::enums::ChargingProfileStatus::Accepted {
                     info!(">> charging profile accepted");
                 } else {
-                    error!(">> charging profile: {:?}", result.payload.status);
+                    error!(status = ?result.payload.status, ">> charging profile");
                 }
             }
             Ok(TypedCallResult::Reset(result)) => {
@@ -271,7 +268,7 @@ impl OcppInterface {
                         ts: chrono::Utc::now().into(),
                         status: ChargeStatus::Unknown,
                     }) {
-                        error!("error sending notification: {err}");
+                        error!(%err, "error sending notification");
                     }
                     info!(">> reset accepted");
                 } else {
@@ -291,7 +288,7 @@ impl OcppInterface {
                 );
             }
             other => {
-                info!(">> incoming {other:?}");
+                info!(?other, ">> incoming");
             }
         }
     }
@@ -303,14 +300,14 @@ impl OcppInterface {
         response: A::ResponseType,
     ) {
         if let Some(prev) = self.pending_response.take() {
-            error!("un-sent previous response {prev:?}");
+            error!(?prev, "un-sent previous response");
         }
         match action.get_response(unique_id, response) {
             Ok(response) => {
                 self.pending_response = Some(response);
             }
             Err(err) => {
-                error!("Failed to build response: {err} {action:?}");
+                error!(%err, ?action, "Failed to build response");
             }
         }
     }
@@ -419,14 +416,14 @@ impl OcppInterface {
                     ]
                 }
                 SetMeterValueAlignedInterval(interval) => {
-                    info!("<< setting meter value clock aligned interval to {interval}");
+                    info!(interval, "<< setting meter value clock aligned");
                     vec![Action::ChangeConfiguration(call::ChangeConfiguration {
                         key: "ClockAlignedDataInterval".to_string(),
                         value: interval.to_string(),
                     })]
                 }
                 SetServerAddress(address) => {
-                    info!("<< setting server address to {address}");
+                    info!(address, "<< setting server");
                     evse.permanent_0w_set();
                     // see comment about reboot above
                     vec![
@@ -453,7 +450,7 @@ impl OcppInterface {
                 }
                 StopTransaction => {
                     let transaction_id = evse.last_known_transaction_id();
-                    info!("<< sending StopTransaction for {transaction_id}");
+                    info!(tid = transaction_id, "<< sending StopTransaction");
                     vec![Action::RemoteStopTransaction(call::RemoteStopTransaction {
                         transaction_id,
                     })]
@@ -477,7 +474,7 @@ impl OcppInterface {
                 {
                     Ok(call) => res.push(call),
                     Err(err) => {
-                        error!("skipping call due to error: {err}");
+                        error!(%err, "skipping call due to error");
                     }
                 }
             }
