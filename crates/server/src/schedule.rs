@@ -962,7 +962,6 @@ mod tests {
 
         let energy_to_add = ((0.55 - 0.2) * DEFAULT_CAPACITY as f32) as u64;
 
-        // FIXME unlimited could come with a target SoC
         let schedule = ChargingSchedule::new_unlimited_active();
         assert_eq!(
             Some(RemainingDurationEnergy {

@@ -156,6 +156,7 @@ impl Evse {
         }
     }
 
+    // FIXME error out / rollback if the charging profile is not accepted
     /// Installs a plan whose schedule is already computed: persists it, queues
     /// the `SetChargingProfile`, and notifies clients of the applied plan + its
     /// computed schedule. The caller inactivated the previous schedule and

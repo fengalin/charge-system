@@ -69,7 +69,6 @@ fn plan_card_html(applied: &AppliedChargingPlan, bms: &Bms, remaining_id: &str) 
     let plan = &applied.plan;
     // Blocking has no schedule, target or remaining time — the card body is
     // just the plan name.
-    // FIXME also allow defining a target SoC for Unlimited
     if matches!(plan, ChargingPlan::Blocking | ChargingPlan::Unlimited) {
         return format!(
             "<div class=\"kv\"><span>Plan</span><b>{}</b></div>",

@@ -100,7 +100,6 @@ pub enum ChargingPlan {
     /// Start now, stop at `target_soc` (*fraction* 0–1).
     Asap { target_soc: f32, power_limit: u32 },
     /// No plan in effect (no restriction on charging power).
-    // FIXME unlimited could come with a target SoC (needs a different name)
     Unlimited,
 }
 
