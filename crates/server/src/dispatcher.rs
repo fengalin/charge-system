@@ -41,7 +41,9 @@ pub struct Dispatcher {
     ocpp_if: OcppInterface,
     evse: Evse,
     /// Read timeout on the CP websocket (any frame resets it; the CP pings
-    /// every 40 s). Configurable via `--ocpp-read-timeout`.
+    /// every 40 s). The CP goes completely silent while negotiating with the
+    /// EV, so the default leaves room for that. Configurable via
+    /// `--ocpp-read-timeout`.
     read_timeout: Duration,
     /// Calls that couldn't be written before the previous connection died;
     /// re-sent first once the CP reconnects.
@@ -104,6 +106,14 @@ impl Dispatcher {
                     log_accept_failure = true;
 
                     if let Err(err) = self.listen(stream).await {
+                        // Drop the dead stream right away: `listen` only clears
+                        // `ws_stream` when a Close frame is received, so on any
+                        // other error the old TCP connection would stay open but
+                        // unread until the next `listen` replaces it — the CP
+                        // would keep writing into a socket nobody reads and its
+                        // own "no answer" watchdog would fire. Dropping closes
+                        // the socket immediately.
+                        self.ws_stream = None;
                         warn!("error listening to OCPP ws: {err}");
                         self.notif_error();
                     }

@@ -208,8 +208,9 @@ a named workspace profile instead.
   server answers 200 before the command runs); once the queue is full, the
   `send_timeout` (`CMD_SEND_TIMEOUT`, 5 s) makes the POST fail fast with 503
   instead of hanging. The dispatcher bounds all CP websocket operations:
-  handshake 10 s, reads `--ocpp-read-timeout` (default 60 s, the CP pings
-  every 40 s), writes 3 × 10 s then the connection is dropped and undelivered
+  handshake 10 s, reads `--ocpp-read-timeout` (default 120 s, the CP pings
+  every 40 s but goes silent for over a minute while negotiating with the
+  EV), writes 3 × 10 s then the connection is dropped and undelivered
   calls re-queued for the next connection; the unix-socket notifier drops a
   client that doesn't read within 5 s.
 - The shared notification channel (`main.rs`, capacity 64) fans out to the
