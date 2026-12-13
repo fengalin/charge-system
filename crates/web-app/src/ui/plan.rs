@@ -323,10 +323,9 @@ fn selected_kind() -> Result<PlanKind, String> {
     Err("No plan kind chips.".into())
 }
 
-/// Build the request body from the form, or `None` when a deadline is needed
-/// but missing. Blocking / Unlimited carry no options (`target_soc`,
-/// `deadline` and `power_limit` are `None`); `target_soc` is a *fraction*
-/// (0–1) on the wire.
+/// Builds the request body from the form, or `None` when a deadline is needed but missing
+///
+/// Blocking / Unlimited carry no options. `target_soc` is a *fraction (0–1) on the wire.
 fn build_charing_plan() -> Result<ChargingPlan, String> {
     // FIXME we could want to define a target_soc in unlimited (eventhough a better name would be used)
     let kind = selected_kind()?;

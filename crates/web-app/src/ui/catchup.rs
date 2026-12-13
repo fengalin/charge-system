@@ -103,10 +103,9 @@ pub(crate) fn console_error(what: &str, err: &str) {
     web_sys::console::error_1(&JsValue::from_str(&format!("{what}: {err}")));
 }
 
-/// SSE `charging_plan` handler: apply the plan now in effect on the EVSE (or
-/// its absence, `Unlimited`) to the server state, including the target SoC it
-/// sets — then re-seed the target widget and render. Mirrors what the
-/// webserver's recording task records into its world.
+/// SSE `charging_plan` handler: apply the plan now in effect on the EVSE to the server state,
+/// including the target SoC it sets — then re-seed the target widget and render. Mirrors what
+/// the webserver's recording task records into its world.
 pub(crate) fn on_charging_plan(applied: AppliedChargingPlan) {
     let known = state::with_state(|s| {
         let Some(ref mut srv) = s.server else {
@@ -116,9 +115,8 @@ pub(crate) fn on_charging_plan(applied: AppliedChargingPlan) {
         true
     });
     if !known {
-        // No state snapshot yet (the page just opened): the event raced the
-        // first fetch — re-fetch rather than dropping it (the in-flight
-        // response may already have missed the plan).
+        // No state snapshot yet (the page just opened): the event raced the first fetch.
+        // Re-fetch rather than dropping it (the in-flight response may already have missed the plan).
         refresh(RefreshScope::All);
         return;
     }
