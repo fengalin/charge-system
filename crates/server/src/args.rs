@@ -16,9 +16,10 @@ pub struct Args {
     #[clap(
         long,
         help = "drop the CP websocket connection when no message arrives within \
-                this many seconds (the CP pings every 40 s, so this only fires on \
-                a dead connection)",
-        default_value_t = 60
+                this many seconds (the CP pings every 40 s; it goes silent for \
+                over a minute while negotiating with the EV, so the default \
+                leaves room for that)",
+        default_value_t = 120
     )]
     pub ocpp_read_timeout: u16,
 
