@@ -172,7 +172,6 @@ impl Evse {
                 .push_back(CommandToChargingPoint::ClearChargingProfile);
         } else {
             info!(plan = %self.charging_schedule.plan.kind(), "(re)applying plan");
-            // FIXME might not be needed
             if let Some(ref cs) = self.charging_session
                 && !cs.is_complete()
             {

@@ -370,28 +370,37 @@ impl SetChargingProfileBuilder {
                 .and_utc())
         .num_seconds() as _;
 
+        let start_ts = ocpp_v16::DateTimeWrapper::new(self.start_schedule);
+
         call::SetChargingProfile {
-            connector_id: 0, // FIXME try with 1
+            connector_id: 1, // only 1 for my CP
             cs_charging_profiles: ocpp_v16::ChargingProfile {
                 charging_profile_id, // FIXME keep track of this
                 transaction_id: self.tid,
                 stack_level: 0, // highest gets highest priority
-                charging_profile_purpose: ChargingProfilePurposeType::ChargePointMaxProfile,
+                charging_profile_purpose: if self.tid.is_none() {
+                    ChargingProfilePurposeType::ChargePointMaxProfile
+                } else {
+                    // FIXME this is only valid when the transaction is started by the CP
+                    // (which is the only case supported ATM)
+                    ChargingProfilePurposeType::TxDefaultProfile
+                },
                 // FIXME unsure whether this is considered by the charging point
                 charging_profile_kind: ChargingProfileKindType::Absolute,
                 // FIXME only weekly supported?
                 recurrency_kind: None,
-                valid_from: None,
+                valid_from: Some(start_ts),
                 valid_to: None,
                 charging_schedule: ocpp_v16::ChargingSchedule {
-                    duration: None,
+                    duration: None, // always open ended
                     // FIXME seems to be ignored by the charging point
+                    // FIXME see if setting valid_from changes anything
                     // need to clarify (for absolute profile kind):
                     // * does the schedule starts running relatively to submission?
                     // * does the schedule starts running when the transaction starts?
                     // the later would also explain the behaviour observed
                     // when requesting the schedule
-                    start_schedule: Some(ocpp_v16::DateTimeWrapper::new(self.start_schedule)),
+                    start_schedule: Some(start_ts),
                     charging_rate_unit: ChargingRateUnitType::W,
                     charging_schedule_period: self.build_charging_schedule(),
                     min_charging_rate: None,
