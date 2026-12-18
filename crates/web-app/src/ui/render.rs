@@ -225,7 +225,10 @@ fn render_soc() {
 pub(crate) fn render_tiles() {
     let tiles: Option<Vec<(&str, String)>> = state::with_state(|s| {
         let srv = s.server.as_ref()?;
-        let last = s.metrics.last();
+        // Tiles read the CP's meter values only: the newest MeterValues
+        // sample (DPM samples ride along in the buffer but are not rendered
+        // yet).
+        let last = s.metrics.iter().rev().find_map(state::mv_of);
         let power_txt = match (srv.status, last.and_then(|m| m.power)) {
             (ChargeStatus::Charging, Some(p)) => format!("{:.3} kW", p as f64 / 1000.0),
             _ => "—".to_string(),

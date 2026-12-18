@@ -6,8 +6,8 @@ use tracing::{error, info, trace, warn};
 use std::collections::VecDeque;
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargingPlan, DpmSelection, MeterValueSelection,
-    notification::{self, Notification},
+    AppliedChargingPlan, Bms, ChargingPlan, DpmSelection, MeterValueSelection, Notification,
+    notification,
 };
 
 use crate::{
@@ -541,7 +541,7 @@ impl Evse {
         self.maybe_have_energy(&mv, tid);
 
         // Always notif, it adds data points in case user just connected
-        if let Err(err) = self.notif_tx.send(Notification::Metrics(mv)) {
+        if let Err(err) = self.notif_tx.send(mv.into()) {
             error!(%err, "error sending notification");
         }
     }
@@ -692,9 +692,14 @@ impl Evse {
             || self.last_dpm.is_none()
         {
             info!(%dpm_data, ">> DPM data");
-            self.last_dpm = Some(dpm_data);
+            self.last_dpm = Some(dpm_data.clone());
         } else {
             trace!(?dpm_data, ">> DPM data");
+        }
+
+        // Always notif, it adds data points in case user just connected
+        if let Err(err) = self.notif_tx.send(dpm_data.into()) {
+            error!(%err, "error sending notification");
         }
     }
 
