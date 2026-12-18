@@ -37,8 +37,18 @@ and pushes unix-socket notifications to a local OLED status app.
   are `common_model::Notification`s — there is no more `StreamEvent` relay
   type). Depends on `common_model`; every shared type is used directly from
   there (no re-exports anywhere in this workspace).
-- `crates/charge-system-web-mock` (dir `web_mock/`) — dev-only harness that
-  fakes the server's HTTP surface to smoke-test the front end.
+- `crates/charge-system-web-mock` (dir `web_mock/`) — **UI development
+  harness** for the WASM front end. Serves synthetic charging data with the
+  same wire types for fast UI iteration without hardware. **Not a behavioral
+  replica** — bypasses OCPP, dispatcher, and EVSE entirely. Use `client_simu`
+  + the real server for integration testing.
+  - Control endpoints (`/__control/*`): `POST /__control/status/<Status>`,
+    `POST /__control/plan`, `POST /__control/soc/<f32>`,
+    `POST /__control/disconnect`, `POST /__control/scenario/<name>`,
+    `POST /__control/manual`, `POST /__control/chaos/<probability>`,
+    `GET /__control/state`.
+  - Scenarios: `loop` (default), `idle`, `error`, `deadline`, `disconnected`.
+    CLI: `cargo run -- [port] [--scenario <name>]`.
 - `crates/web-app/` — the WASM front end. A regular workspace **member**
   (the editor's rust-analyzer indexes the repo as one workspace root, so it
   must not be split out); built to wasm with wasm-pack, see Build & run.
@@ -141,7 +151,9 @@ cargo run -- run                         # run the server (web 9080 / OCPP 9000;
 cargo run -- reboot                      # one-shot OCPP command, then exit
 cargo test                               # server unit tests
 cargo clippy --workspace                 # all crates
-cd crates/web_mock && cargo run          # frontend verification harness (port 9180)
+cd crates/web_mock && cargo run          # UI dev harness: synthetic data (port 9180)
+                                         #   --scenario loop|idle|error|deadline|disconnected
+                                         #   control: POST /__control/status/Charging etc.
 cd crates/web-app && wasm-pack build --target web --out-dir ../../static/wasm \
   --profile release-slim
 ```
