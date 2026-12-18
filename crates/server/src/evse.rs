@@ -24,50 +24,14 @@ pub struct Evse {
     meter_value_observer: MeterValueObserver,
     last_dpm: Option<DpmSelection>,
     command_queue: VecDeque<CommandToChargingPoint>,
+    charge_status: notification::ChargeStatus,
     charging_session: Option<ChargingSession>,
     charging_schedule: ChargingSchedule,
-    /// The last `StatusNotification` had status `Finishing`: on the next
-    /// `Available`, apply the default plan (see the status handler below).
-    saw_finishing: bool,
     notif_tx: broadcast::Sender<Notification>,
 }
 
 impl Evse {
-    pub fn new(mut bms: Bms, notif_tx: broadcast::Sender<Notification>) -> Self {
-        let (last_charging_session, last_charging_sched_res) = {
-            let db = Database::get();
-            (
-                db.get_last_charging_session(&mut bms)
-                    .expect("valid db interface"),
-                db.get_last_charging_schedule(),
-            )
-        };
-
-        let charging_schedule = match last_charging_sched_res {
-            Ok(mut charging_schedule) => {
-                if !charging_schedule.is_active() {
-                    warn!("Last charging schedule is inactive => will set a blocking plan");
-                    charging_schedule = ChargingSchedule::new_blocking_active();
-                    Database::get()
-                        .insert_charging_schedule(&mut charging_schedule)
-                        .expect("persist Blocking Plan");
-                } else {
-                    bms.target_soc = charging_schedule.plan.target_soc();
-                }
-
-                charging_schedule
-            }
-            Err(err) => {
-                error!(%err, "Error retrieving last charging schedule => will set a blocking plan");
-                let mut charging_schedule = ChargingSchedule::new_blocking_active();
-                Database::get()
-                    .insert_charging_schedule(&mut charging_schedule)
-                    .expect("persist Blocking Plan");
-
-                charging_schedule
-            }
-        };
-
+    pub fn new(bms: Bms, notif_tx: broadcast::Sender<Notification>) -> Self {
         let mut this = Evse {
             bms,
             last_known_tid: 0,
@@ -76,10 +40,19 @@ impl Evse {
             meter_value_observer: Default::default(),
             last_dpm: None,
             command_queue: VecDeque::new(),
+            charge_status: notification::ChargeStatus::Unknown,
             charging_session: None,
-            charging_schedule,
-            saw_finishing: false,
+            charging_schedule: ChargingSchedule::new_blocking_active(),
             notif_tx,
+        };
+
+        let (last_charging_session, last_charging_sched_res) = {
+            let db = Database::get();
+            (
+                db.get_last_charging_session(&mut this.bms)
+                    .expect("valid db interface"),
+                db.get_last_charging_schedule(),
+            )
         };
 
         if let Some(ref cs) = last_charging_session {
@@ -92,16 +65,39 @@ impl Evse {
                 let first_snapshot = cs.first_snapshot().expect("at least one");
                 this.last_known_stop_energy = Some(first_snapshot.energy);
 
+                match last_charging_sched_res {
+                    Ok(mut charging_schedule) => {
+                        if !charging_schedule.is_active() {
+                            warn!("Last charging schedule is inactive => will use a blocking plan");
+                            charging_schedule = ChargingSchedule::new_blocking_active();
+                            Database::get()
+                                .insert_charging_schedule(&mut charging_schedule)
+                                .expect("persist Blocking Plan");
+                        } else {
+                            this.bms.target_soc = charging_schedule.plan.target_soc();
+                        }
+                    }
+                    Err(err) => {
+                        error!(%err, "Error retrieving last charging schedule => will use a blocking plan");
+                        let mut charging_schedule = ChargingSchedule::new_blocking_active();
+                        Database::get()
+                            .insert_charging_schedule(&mut charging_schedule)
+                            .expect("persist Blocking Plan");
+                    }
+                };
+
                 this.charging_session = last_charging_session;
             }
         } else {
             info!("no known charging session");
         }
 
-        info!(schedule = %this.charging_schedule, "charging schedule");
-        info!(bms = %this.bms, "BMS");
+        this.notif_state(Utc::now(), this.charge_status);
 
+        info!(%this.charging_schedule, "applying charging schedule");
         this.notify_charging_plan(this.charging_schedule.get_applied_plan());
+
+        info!(bms = %this.bms, "BMS");
 
         this
     }
@@ -131,7 +127,7 @@ impl Evse {
         }
     }
 
-    pub fn set_charging_plan(&mut self, charging_plan: ChargingPlan) {
+    pub fn compute_charging_plan(&mut self, charging_plan: ChargingPlan) {
         self.bms.target_soc = charging_plan.target_soc();
         info!(
             plan = %charging_plan,
@@ -142,7 +138,7 @@ impl Evse {
         match ChargingSchedule::try_from_charging_plan(charging_plan, &self.bms) {
             Ok(schedule) => {
                 self.charging_schedule = schedule;
-                self.commit_charging_schedule()
+                self.set_charging_schedule();
             }
             // Any other plan whose schedule couldn't be computed must NOT leave
             // the CP unrestricted: install the default (Blocking) plan instead.
@@ -151,7 +147,7 @@ impl Evse {
                     "## error computing charging schedule => applying blocking plan"
                 );
                 self.charging_schedule = ChargingSchedule::new_blocking_active();
-                self.commit_charging_schedule();
+                self.set_charging_schedule();
             }
         }
     }
@@ -162,7 +158,7 @@ impl Evse {
     /// computed schedule. The caller inactivated the previous schedule and
     /// mirrored the BMS target (the Deadline/Asap variants carry it in the
     /// notification, so no BmsUpdate is needed here).
-    fn commit_charging_schedule(&mut self) {
+    fn set_charging_schedule(&mut self) {
         Database::get()
             .insert_charging_schedule(&mut self.charging_schedule)
             .expect("persist charging schedule");
@@ -172,17 +168,24 @@ impl Evse {
             self.command_queue
                 .push_back(CommandToChargingPoint::ClearChargingProfile);
         } else {
-            info!(plan = %self.charging_schedule.plan.kind(), "(re)applying plan");
-            if let Some(ref cs) = self.charging_session
-                && !cs.is_complete()
-            {
-                self.charging_schedule.set_tid(cs.transaction_id());
-            }
-
             if let Some(target_soc) = self.charging_schedule.plan.target_soc() {
                 self.bms.target_soc = Some(target_soc);
             }
 
+            if let Some(ref cs) = self.charging_session {
+                info!(plan = %self.charging_schedule.plan.kind(), "applying plan");
+
+                self.charging_schedule.set_tid(cs.transaction_id());
+            } else {
+                info!(plan = %self.charging_schedule.plan.kind(), "defined pending plan");
+            }
+        }
+
+        use notification::ChargeStatus::*;
+        if matches!(
+            self.charge_status,
+            Preparing | Charging | SuspendedEvse | SuspendedEv
+        ) {
             self.command_queue
                 .push_back(CommandToChargingPoint::SetChargingSchedule(
                     self.charging_schedule.clone(),
@@ -199,15 +202,6 @@ impl Evse {
             error!(%err, "error broadcasting charging plan notification");
         }
         self.notif_session_progress(Utc::now());
-    }
-
-    pub fn refresh_charging_schedule(&mut self) {
-        if let Err(err) = self.charging_schedule.refresh(&self.bms) {
-            error!(%err, "error refreshing charging schedule");
-            return;
-        }
-
-        self.commit_charging_schedule();
     }
 
     pub fn have_session_stopped_status(&mut self, accepted: bool) {
@@ -298,11 +292,19 @@ impl Evse {
                                 ),
                             );
                             self.charging_session = None;
-                        } else if self.saw_finishing {
-                            self.bms.reset();
-                            self.set_charging_plan(ChargingPlan::Blocking);
-                            self.saw_finishing = false;
                         }
+
+                        self.bms.reset();
+
+                        info!("clearing charging plan and default to blocking on next transaction");
+                        // setting it to Blocking would prevent getting samples MV
+                        // on next Charging status
+                        self.command_queue
+                            .push_back(CommandToChargingPoint::ClearChargingProfile);
+                        // no charging schedule, but next session will block on Charging
+                        self.charging_schedule = ChargingSchedule::new_blocking_active();
+                        self.notify_charging_plan(self.charging_schedule.get_applied_plan());
+
                         self.notif_state(status_ts, notification::ChargeStatus::Available);
                     }
                     ChargePointStatus::Finishing => {
@@ -332,17 +334,10 @@ impl Evse {
                             self.notif_session_progress(status_ts);
                         }
                         self.notif_state(status_ts, notification::ChargeStatus::Finishing);
-
-                        // Remember Finishing: it is the trigger for applying the
-                        // default plan on the following Available.
-                        self.saw_finishing = true;
                     }
                     ChargePointStatus::Preparing
                     | ChargePointStatus::Charging
                     | ChargePointStatus::SuspendedEVSE => {
-                        // the EV is not charging due to EVSE not providing
-                        // energy (e.g. charging period with power limit set to 0)
-                        // however, the session can still be restarted
                         if let Some(ref mut cs) = self.charging_session {
                             // we can't ensure this is the same session
                             // and can only hope we got at least one MeterValue
@@ -351,22 +346,26 @@ impl Evse {
                             cs.set_state(&status.status);
 
                             if matches!(
-                                status.status,
-                                ChargePointStatus::Charging | ChargePointStatus::SuspendedEVSE
-                            ) {
-                                // * ensure periods are set as expected
-                                // * replace the plan with a blocking plan when expired
-                                //   so we don't keep around a expired plan
-                                // * add transaction id FIXME remove if not needed
-                                // * prevent unwanted charging on Mon 0:00 UTC (charging)
-                                self.refresh_charging_schedule();
+                                self.charge_status,
+                                notification::ChargeStatus::SuspendedEvse
+                                    | notification::ChargeStatus::SuspendedEv
+                            ) && status.status == ChargePointStatus::Charging
+                            {
+                                // switching back to charging, let's recompute the plan
+                                // so the CP uses the right version. This is specifically
+                                // important because the CP I use resests on Mon 0:00 UTC,
+                                // and can start charging without being told so.
+                                if let Err(err) = self.charging_schedule.refresh(&self.bms) {
+                                    error!(%err, "error refreshing charging schedule");
+                                }
+                                self.set_charging_schedule();
                             }
 
-                            self.notif_session_progress(status_ts);
                             self.notif_state(
                                 status_ts,
                                 ChargingSessionState::from(&status.status).into(),
                             );
+                            self.notif_session_progress(status_ts);
                         } else if matches!(status.status, ChargePointStatus::Preparing) {
                             self.notif_state(status_ts, notification::ChargeStatus::Preparing);
                         } else {
@@ -462,10 +461,10 @@ impl Evse {
         );
         self.charging_session = Some(cs);
 
-        // A new session changed the BMS (initial/current energy) — broadcast
-        // it so clients' session-energy bookkeeping (current − initial) is
-        // correct from the first status event.
-        self.broadcast_bms_update(ts);
+        if let Err(err) = self.charging_schedule.refresh(&self.bms) {
+            error!(%err, "error refreshing charging schedule");
+        }
+        self.set_charging_schedule();
     }
 
     /// Handles incoming stop transaction from charging point
@@ -575,7 +574,6 @@ impl Evse {
                                 ));
 
                                 self.start_session(ts, tid, energy);
-                                self.notif_session_progress(ts);
                             }
                         } else {
                             warn!(
@@ -589,7 +587,6 @@ impl Evse {
                         warn!(tid, ts = %ts.with_timezone(&Local), "## Increasing energy & tid for unknown session");
 
                         self.start_session(ts, tid, energy);
-                        self.notif_session_progress(ts);
                     }
                 }
                 Stationnary(_) => {
@@ -614,7 +611,6 @@ impl Evse {
                                 ));
 
                                 self.start_session(ts, tid, energy);
-                                self.notif_session_progress(ts);
                             }
                         } else if let Some(last_snapshot) = cs.last_snapshot()
                             && last_snapshot.energy != energy
@@ -630,7 +626,6 @@ impl Evse {
                         warn!(tid, ts = %ts.with_timezone(&Local), "## Stationary energy with tid & for unknown session");
 
                         self.start_session(ts, tid, energy);
-                        self.notif_session_progress(ts);
                     }
                 }
                 Probation(_) => {
@@ -664,7 +659,7 @@ impl Evse {
 
         let soc_progress = cs.add_snapshot(&mut self.bms, snapshot);
 
-        if self.charging_schedule.plan == ChargingPlan::Unlimited
+        if self.charging_schedule.plan.is_unlimited()
             && !cs.is_complete()
             && soc_progress.is_complete()
         {
@@ -706,17 +701,22 @@ impl Evse {
     /// Call this when a permanent 0 W (Blocking) schedule was set
     pub fn permanent_0w_set(&mut self) {
         self.charging_schedule = ChargingSchedule::new_blocking_active();
-        self.commit_charging_schedule();
+        self.set_charging_schedule();
     }
 
     fn notif_session_progress(&self, ts: DateTime<Utc>) {
         if let Some(ref cs) = self.charging_session
             && !cs.is_complete()
         {
+            let remain_sched = self
+                .charging_schedule
+                .remaining(ts, &self.bms)
+                .map_or(String::from('—'), |rem| rem.to_string());
+
             info!(
                 %cs,
                 ts = %ts.with_timezone(&Local),
-                remain_sched = %self.charging_schedule.remaining(ts, &self.bms).map_or(String::from('—'), |rem| rem.to_string()),
+                remain_sched,
                 soc_target = %self.bms.target_soc_str(),
                 "## session",
             );
@@ -725,7 +725,7 @@ impl Evse {
         self.broadcast_bms_update(ts);
     }
 
-    fn notif_state(&self, ts: DateTime<Utc>, status: notification::ChargeStatus) {
+    fn notif_state(&mut self, ts: DateTime<Utc>, status: notification::ChargeStatus) {
         trace!(?status, "notifiying");
         if let Err(err) = self.notif_tx.send(Notification::Status {
             ts: ts.into(),
@@ -733,6 +733,8 @@ impl Evse {
         }) {
             error!(%err, "error sending notification");
         }
+
+        self.charge_status = status;
     }
 
     pub fn last_known_transaction_id(&mut self) -> i32 {

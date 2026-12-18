@@ -159,7 +159,7 @@ impl Dispatcher {
                             self.evse.set_initial_soc(soc);
                         }
                         CommandToChargingPoint::SetChargingPlan(charging_plan) => {
-                            self.evse.set_charging_plan(charging_plan);
+                            self.evse.compute_charging_plan(charging_plan);
                         }
                         // OCPP commands to be sent to the charging point
                         other => self.ocpp_if.push_command(other),
