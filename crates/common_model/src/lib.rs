@@ -24,7 +24,7 @@ pub mod meter_value;
 pub use meter_value::MeterValueSelection;
 
 pub mod notification;
-pub use notification::{ChargeStatus, Notification, Ts};
+pub use notification::{ChargeStatus, MetricSource, Metrics, Notification, Ts};
 
 pub mod plan;
 pub use plan::{AppliedChargingPlan, ChargingPlan, PlanKind, PlanPreview};

@@ -15,7 +15,7 @@ use tower_http::ServiceExt;
 use tower_http::services::ServeDir;
 use tracing::info;
 
-use charge_system_common_model::{ChargingPlan, MeterValueSelection, Ts};
+use charge_system_common_model::{ChargingPlan, Ts};
 use charge_system_web_model::EventLogEntry;
 
 use super::state::AppState;
@@ -110,7 +110,7 @@ where
 }
 
 #[derive(serde::Deserialize)]
-struct MeterValuesQuery {
+struct MetricsQuery {
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
 }
@@ -137,7 +137,7 @@ struct SetInitSocRequest {
 pub fn router(st: AppState) -> Router {
     Router::new()
         .route("/api/state", get(get_state))
-        .route("/api/metrics", get(get_meterics))
+        .route("/api/metrics", get(get_metrics))
         .route("/api/events", get(get_events))
         .route("/api/plans/apply", post(apply_plan))
         .route("/api/plans/stop", post(stop_plan))
@@ -165,27 +165,16 @@ async fn get_state(State(st): State<AppState>) -> Response {
     json(&state)
 }
 
-async fn get_meterics(State(st): State<AppState>, Query(q): Query<MeterValuesQuery>) -> Response {
+async fn get_metrics(State(st): State<AppState>, Query(q): Query<MetricsQuery>) -> Response {
     let samples = {
         let w = st.world.lock().await;
         let from = q.from.unwrap_or(w.last_ts - chrono::Duration::hours(1));
         let to = q.to.unwrap_or(w.last_ts);
-        // Clamp the window to 24 h so a client can't request the full 7-day ring
+        // Clamp the window to 24 h so a client can't request the full ring
         // in one response.
         let from = from.max(to - chrono::Duration::hours(24));
         let (from, to) = (Ts::from_utc(from), Ts::from_utc(to));
-        // The ring is append-only in arrival order (ts non-decreasing), so
-        // binary-search the window bounds instead of scanning every entry.
-        let start = w
-            .meter_values
-            .binary_search_by(|mv| mv.ts.cmp(&from))
-            .unwrap_or_else(|i| i);
-        w.meter_values
-            .iter()
-            .skip(start)
-            .take_while(|mv| mv.ts <= to)
-            .cloned()
-            .collect::<Vec<MeterValueSelection>>()
+        w.metrics_range(from, to)
     };
     json(&samples)
 }

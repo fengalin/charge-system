@@ -600,9 +600,13 @@ pub fn hide_all_tips() {
 pub fn sync() {
     auto_enable();
     drop_disabled();
-    // Downsample once per sync (not once per chart / per clone).
+    // Downsample once per sync (not once per chart / per clone). DPM
+    // samples ride along in the buffer but are not rendered yet: extract
+    // the CP's meter values only.
     state::with_state(|s| {
-        let ds = downsample(&s.metrics, MAX_POINTS).into_owned();
+        let mv: Vec<MeterValueSelection> =
+            s.metrics.iter().filter_map(state::mv_of).cloned().collect();
+        let ds = downsample(&mv, MAX_POINTS).into_owned();
         set_last_ds(ds, s.window);
     });
     let empty = LAST_DS.with(|c| c.borrow().as_ref().is_none_or(|(ds, _)| ds.is_empty()));
@@ -639,7 +643,9 @@ pub fn sync() {
 /// Redraw without (re)filtering; used on window resize.
 fn redraw_all() {
     state::with_state(|s| {
-        let ds = downsample(&s.metrics, MAX_POINTS).into_owned();
+        let mv: Vec<MeterValueSelection> =
+            s.metrics.iter().filter_map(state::mv_of).cloned().collect();
+        let ds = downsample(&mv, MAX_POINTS).into_owned();
         set_last_ds(ds, s.window);
     });
     let empty = LAST_DS.with(|c| c.borrow().as_ref().is_none_or(|(ds, _)| ds.is_empty()));
@@ -909,7 +915,7 @@ impl MetricDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::Ts;
+    use charge_system_common_model::{Metrics, Ts};
     use web_sys::Element;
 
     fn sample(t: i64) -> MeterValueSelection {
@@ -974,7 +980,7 @@ mod tests {
             s.energy = false;
             s.voltage = false;
             s.temp = true;
-            s.metrics = (0..20).map(sample).collect();
+            s.metrics = (0..20).map(|t| Metrics::MeterValues(sample(t))).collect();
         });
         sync();
         with_charts_ref(|charts| {

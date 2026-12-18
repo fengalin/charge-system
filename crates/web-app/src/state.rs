@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use charge_system_common_model::MeterValueSelection;
+use charge_system_common_model::{MeterValueSelection, Metrics};
 use charge_system_web_model::{EventLogEntry, MAX_EVENTS, ServerState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -25,7 +25,7 @@ pub enum Link {
 
 pub struct ClientState {
     pub server: Option<ServerState>,
-    pub metrics: Vec<MeterValueSelection>, // visible metrics window (oldest → newest)
+    pub metrics: Vec<Metrics>, // visible metrics window, sorted by ts (oldest → newest)
     pub events: Vec<EventLogEntry>,        // newest first
     pub link: Link,
     /// Timestamp (ms) of the newest message received from the server — the
@@ -271,10 +271,14 @@ pub fn is_enabled(key: &str) -> bool {
     with_state(|s| metric_flag(s, key).copied().unwrap_or(false))
 }
 
-/// Does metric `key` have at least one data point in the current sample
-/// window?
+/// Returns whether the current window has CP data for metric `key`
 pub fn has_data(key: &str) -> bool {
-    with_state(|s| s.metrics.iter().any(|m| metric_value_of(key, m).is_some()))
+    with_state(|s| {
+        s.metrics
+            .iter()
+            .filter_map(mv_of)
+            .any(|mv| metric_value_of(key, mv).is_some())
+    })
 }
 
 /// The display value of metric `key` in a sample (kW / kWh / V / °C), or
@@ -288,6 +292,33 @@ pub fn metric_value_of(key: &str, m: &MeterValueSelection) -> Option<f64> {
         "energy" => m.energy.map(|w| w as f64 / 1000.0),
         _ => None,
     }
+}
+
+/// Returns the CP's meter values from a metrics sample, if present
+pub fn mv_of(m: &Metrics) -> Option<&MeterValueSelection> {
+    match m {
+        Metrics::MeterValues(mv) => Some(mv),
+        Metrics::DpmData(_) => None,
+    }
+}
+
+/// Inserts a live sample, keeping the buffer sorted by timestamp
+///
+/// Arrival order may differ from timestamp order. Samples outside the window
+/// relative to the newest sample are dropped.
+pub fn push_metric(m: Metrics) {
+    with_state(|s| {
+        let pos = s.metrics.partition_point(|x| x.ts() <= m.ts());
+        s.metrics.insert(pos, m);
+        let Some(newest) = s.metrics.last().map(|x| x.ts().0) else {
+            return;
+        };
+        let from = newest - s.window;
+        let cut = s.metrics.partition_point(|x| x.ts().0 < from);
+        if cut > 0 {
+            s.metrics.drain(..cut);
+        }
+    });
 }
 
 /// Record that the user explicitly toggled metric `key` (on or off). A

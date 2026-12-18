@@ -1,4 +1,4 @@
-//! local clients (the external OLED status app).
+//! Wire types for the unix socket notification channel
 //!
 //! These types are serialized to JSON and written to [`UNIX_SOCKET_PATH`] by
 //! the server's `UnixSocketNotifier`.
@@ -6,6 +6,7 @@
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::bms::Bms;
+use crate::dpm_data::DpmSelection;
 use crate::meter_value::MeterValueSelection;
 use crate::plan::AppliedChargingPlan;
 
@@ -25,7 +26,7 @@ pub enum Notification {
         ts: Ts,
         state: ChargeSystemConnectionState,
     },
-    Metrics(MeterValueSelection),
+    Metrics(Metrics),
     /// A plan was applied on the EVSE (including the plan-less `Unlimited` and
     /// the default post-session `Blocking`, both with no periods): the
     /// requested plan + the schedule it computed.
@@ -85,6 +86,57 @@ pub enum ChargeSystemConnectionState {
     ServerDisconnected,
     Error,
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum Metrics {
+    MeterValues(MeterValueSelection),
+    DpmData(DpmSelection),
+}
+
+impl From<MeterValueSelection> for Notification {
+    fn from(mv: MeterValueSelection) -> Self {
+        Self::Metrics(Metrics::MeterValues(mv))
+    }
+}
+
+impl From<DpmSelection> for Notification {
+    fn from(dpm: DpmSelection) -> Self {
+        Self::Metrics(Metrics::DpmData(dpm))
+    }
+}
+
+/// The origin of a metric sample
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum MetricSource {
+    MeterValues,
+    DpmData,
+}
+
+impl Metrics {
+    pub fn ts(&self) -> Ts {
+        match self {
+            Metrics::MeterValues(mv) => mv.ts,
+            Metrics::DpmData(dpm) => dpm.ts,
+        }
+    }
+
+    pub fn source(&self) -> MetricSource {
+        match self {
+            Metrics::MeterValues(_) => MetricSource::MeterValues,
+            Metrics::DpmData(_) => MetricSource::DpmData,
+        }
+    }
+
+    pub fn energy(&self) -> Option<u64> {
+        match self {
+            Metrics::MeterValues(mv) => mv.energy,
+            Metrics::DpmData(_) => None,
+        }
+    }
+}
+
 /// A timestamp on the wire, as **milliseconds since the Unix epoch**.
 ///
 /// We store/serialize epoch millis (not ISO-8601 strings) for two reasons:
@@ -124,6 +176,7 @@ impl Ts {
         .expect("clamped value is representable")
     }
 
+    /// Returns the current wall-clock time at the wire type's millisecond precision
     pub fn now() -> Self {
         Self(Utc::now().timestamp_millis())
     }

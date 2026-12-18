@@ -59,10 +59,10 @@ use tracing::{debug, info, warn};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Notification, SoC,
-    Ts, bms,
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Metrics,
+    Notification, SoC, Ts, bms,
 };
-use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METER_VALUES, ServerState};
+use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METRICS, ServerState};
 
 // Relative to the CWD when run via `cd crates/web_mock && cargo run`.
 const STATIC_DIR: &str = "../../static";
@@ -125,7 +125,7 @@ struct World {
     charging_plan: AppliedChargingPlan,
     initial_soc: Option<f32>,
     energy: u64,
-    metrics: VecDeque<MeterValueSelection>,
+    metrics: VecDeque<Metrics>,
     events: VecDeque<EventLogEntry>,
     scenario: Scenario,
     /// When set, the synthetic driver is paused (manual control mode).
@@ -156,8 +156,8 @@ impl World {
     fn push_sample(&mut self, mv: MeterValueSelection) {
         let ts = mv.ts.to_utc();
         let energy = mv.energy;
-        self.metrics.push_back(mv);
-        self.metrics.retain_back(MAX_METER_VALUES);
+        self.metrics.push_back(Metrics::MeterValues(mv));
+        self.metrics.retain_back(MAX_METRICS);
         self.last_ts = ts;
         if let Some(e) = energy {
             self.energy = e;
@@ -320,13 +320,13 @@ async fn get_metrics(State(st): State<AppState>, Query(q): Query<MeterValuesQuer
     // binary-search the window bounds instead of scanning every entry.
     let start = w
         .metrics
-        .binary_search_by(|mv| mv.ts.cmp(&from))
+        .binary_search_by(|m| m.ts().cmp(&from))
         .unwrap_or_else(|i| i);
-    let metrics: Vec<MeterValueSelection> = w
+    let metrics: Vec<Metrics> = w
         .metrics
         .iter()
         .skip(start)
-        .take_while(|mv| mv.ts <= to)
+        .take_while(|m| m.ts() <= to)
         .cloned()
         .collect();
     json(&metrics)
@@ -893,7 +893,7 @@ async fn drive_loop(st: &AppState) {
                 });
                 w.push_sample(mv.clone());
             }
-            let _ = tx.send(Notification::Metrics(mv));
+            let _ = tx.send(Notification::Metrics(Metrics::MeterValues(mv)));
             // First transition to Charging status.
             if i == 0 {
                 let mut w = world.lock().await;
