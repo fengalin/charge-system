@@ -228,13 +228,13 @@ impl ChargingPlan {
             if from_instant > period.start.to_utc() && from_instant < period_end {
                 rem.add_duration(
                     period_end - from_instant,
-                    period.power_limit - bms::STATIC_LOSS,
+                    period.power_limit - bms::AVG_STATIC_LOSS,
                 );
                 continue;
             }
             rem.add_duration(
                 Duration::seconds(period.duration_s as _),
-                period.power_limit - bms::STATIC_LOSS,
+                period.power_limit - bms::AVG_STATIC_LOSS,
             );
         }
 
@@ -415,16 +415,16 @@ impl PlanPreview {
                 }
 
                 let power_limit = (*power_limit).min(bms::MAX_POWER);
-                if power_limit <= bms::STATIC_LOSS {
+                if power_limit <= bms::AVG_STATIC_LOSS {
                     // The grid limit wouldn't even cover the static loss: no power would
                     // reach the battery (and the duration math below divides by zero).
                     return Err(ChargingPreviewError::InsufficientPowerLimit {
                         limit: power_limit,
-                        loss: bms::STATIC_LOSS,
+                        loss: bms::AVG_STATIC_LOSS,
                     });
                 }
 
-                let avg_power = power_limit - bms::STATIC_LOSS;
+                let avg_power = power_limit - bms::AVG_STATIC_LOSS;
                 let raw_abs_cur_soc = bms
                     .current_soc()
                     .absolute()

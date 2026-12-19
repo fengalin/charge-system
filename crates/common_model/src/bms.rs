@@ -7,8 +7,8 @@ use tracing::{debug, error, info};
 // FIXME make those a setting also they are not BMS related
 pub const DEFAULT_CAPACITY: u32 = 48_100;
 pub const MAX_POWER: u32 = 7_400;
-pub const STATIC_LOSS: u32 = 400;
-pub const MAX_AVAILABLE_POWER: u32 = MAX_POWER - STATIC_LOSS;
+pub const AVG_STATIC_LOSS: u32 = 400;
+pub const MAX_AVAILABLE_POWER: u32 = MAX_POWER - AVG_STATIC_LOSS;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Bms {
