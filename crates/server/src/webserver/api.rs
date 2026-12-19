@@ -122,12 +122,6 @@ struct EventsQuery {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SetMeterValueSampleIntervalRequest {
-    interval: u16,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SetInitSocRequest {
     /// Last known state of charge at the start of the session, as a
     /// *fraction* 0–1 (see `Bms` / `SoC` invariants).
@@ -143,10 +137,9 @@ pub fn router(st: AppState) -> Router {
         .route("/api/plans/stop", post(stop_plan))
         .route("/api/session/stop", post(stop_session))
         .route("/api/bms/init_soc", post(set_init_soc))
-        .route(
-            "/api/cp/set_meter_value_interval",
-            post(set_meter_value_interval),
-        )
+        .route("/api/cp/set_metrics_config", post(set_metrics_config))
+        .route("/api/cp/reset_metrics_config", post(reset_metrics_config))
+        .route("/api/cp/get_configuration", post(get_configuration))
         .route("/api/cp/reboot", post(cp_reboot))
         .route("/api/stream", get(stream))
         // Revalidate every load (ETag -> 304 when unchanged): without this,
@@ -261,15 +254,26 @@ async fn cp_reboot(State(st): State<AppState>) -> Result<Json<serde_json::Value>
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn set_meter_value_interval(
+async fn set_metrics_config(
     State(st): State<AppState>,
-    JsonBody(r): JsonBody<SetMeterValueSampleIntervalRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    send_cmd(
-        &st,
-        CommandToChargingPoint::SetMeterValueAlignedInterval(r.interval),
-    )
-    .await?;
+    send_cmd(&st, CommandToChargingPoint::SetChargeSystemMetricsConfig).await?;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn reset_metrics_config(
+    State(st): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    send_cmd(&st, CommandToChargingPoint::ResetDefaultMetricsConfig).await?;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn get_configuration(
+    State(st): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    send_cmd(&st, CommandToChargingPoint::GetConfiguration).await?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

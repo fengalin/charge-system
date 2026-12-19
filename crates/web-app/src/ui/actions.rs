@@ -61,57 +61,37 @@ fn el_btn(id: &str) -> HtmlButtonElement {
     dom::el_html(id).dyn_into().expect("button")
 }
 
-/// MeterValue sample interval (s) sent by "Set": the dense cadence used for
-/// detailed logging (the CP reports ~150 s after its firmware update — see
-/// `ocpp.rs`).
-const METER_VALUE_INTERVAL_DENSE: u16 = 150;
-/// MeterValue sample interval (s) sent by "Reset": the CP's standard cadence
-/// (its current factory default — see `ocpp.rs`).
-const METER_VALUE_INTERVAL_DEFAULT: u16 = 4126;
-
 pub(crate) fn init_actions(on_change: Rc<dyn Fn() + 'static>) {
-    let oc = on_change.clone();
-    confirm_action(
-        &el_btn("act-stop-session"),
-        "Stop the current charging session?",
-        move || run_action(api::stop_session(), "Session stopped.", &oc),
-    );
-    let oc = on_change.clone();
-    confirm_action(
-        &el_btn("act-stop-plan"),
-        "Stop the active plan? A running session is blocked at 0 W until a new plan is applied.",
-        move || run_action(api::stop_plan(), "Plan stopped.", &oc),
-    );
-    let oc = on_change.clone();
-    confirm_action(
-        &el_btn("act-reboot"),
-        "Reboot the charge point?",
-        move || run_action(api::reboot_cp(), "Reboot issued.", &oc),
-    );
-    let oc = on_change.clone();
-    on(
-        &el_btn("act-set-meter-value-interval"),
-        "click",
+    on(&el_btn("act-set-metrics-config"), "click", {
+        let oc = on_change.clone();
         move |_e| {
             run_action(
-                api::set_meter_value_interval(METER_VALUE_INTERVAL_DENSE),
-                "Set MeterValue interval issued.",
+                api::set_metrics_config(),
+                "Set Charge System metrics config issued.",
                 &oc,
             );
-        },
-    );
-    let oc = on_change.clone();
-    on(
-        &el_btn("act-reset-meter-value-interval"),
-        "click",
+        }
+    });
+    on(&el_btn("act-reset-metrics-config"), "click", {
+        let oc = on_change.clone();
         move |_e| {
             run_action(
-                api::set_meter_value_interval(METER_VALUE_INTERVAL_DEFAULT),
-                "Reset MeterValue interval issued.",
+                api::reset_metrics_config(),
+                "Reset default metrics config issued.",
                 &oc,
             );
-        },
-    );
+        }
+    });
+    on(&el_btn("act-get-configuration"), "click", {
+        let oc = on_change.clone();
+        move |_e| {
+            run_action(api::get_configuration(), "Get configuration issued.", &oc);
+        }
+    });
+    confirm_action(&el_btn("act-reboot"), "Reboot the charge point?", {
+        let oc = on_change.clone();
+        move || run_action(api::reboot_cp(), "Reboot issued.", &oc)
+    });
 }
 
 // ---------------------------------------------------------------------

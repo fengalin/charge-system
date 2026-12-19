@@ -355,8 +355,8 @@ impl OcppInterface {
                         reset_type: ResetType::Soft,
                     })]
                 }
-                ResetMeterValueConfiguration => {
-                    info!("<< resetting meter value configuration to defaults");
+                ResetDefaultMetricsConfig => {
+                    info!("<< resetting metrics default metrics config");
                     vec![
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "ClockAlignedDataInterval".to_string(),
@@ -395,19 +395,35 @@ impl OcppInterface {
                         }),
                     ]
                 }
-                SetMeterValueConfiguration => {
-                    info!("<< setting meter value specific configuration");
+                SetChargeSystemMetricsConfig => {
+                    info!("<< setting Charge System metrics config");
                     vec![
+                        Action::ChangeConfiguration(call::ChangeConfiguration {
+                            key: "ClockAlignedDataInterval".to_string(),
+                            // these are not very informative (when EV is connected, we get the samples)
+                            value: (2 * 60 * 60).to_string(),
+                        }),
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "MeterValuesAlignedData".to_string(),
                             // Only L1 for my CP
-                            value: "Energy.Active.Import.Register, Energy.Reactive.Import.Register, Temperature, Voltage.L1".to_string(),
+                            value: "Energy.Active.Import.Register, Temperature, Voltage.L1"
+                                .to_string(),
+                        }),
+                        Action::ChangeConfiguration(call::ChangeConfiguration {
+                            key: "MeterValueSampleInterval".to_string(),
+                            value: (2 * 60 + 30).to_string(),
                         }),
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "MeterValuesSampledData".to_string(),
-                            // CP doesn't return Power SoC & Voltage.L1 (also tried the default Voltage)
-                            // FIXME unsure what to do with Energy.Reactive.Import.Register, might want to remove it
-                            value: "Energy.Active.Import.Register, Energy.Reactive.Import.Register, Frequency, Power.Active.Import, Temperature, Voltage.L1".to_string(),
+                            // CP doesn't return SoC & Voltage.L1 (also tried the default Voltage)
+                            value:
+                                "Energy.Active.Import.Register, Power.Active.Import, Temperature"
+                                    .to_string(),
+                        }),
+                        Action::ChangeConfiguration(call::ChangeConfiguration {
+                            key: "CLOCK_ALIGNED_ADDITIONAL_DATA_INTERVAL".to_string(),
+                            // these allow monitoring the house's mains, a by-product of Charge System
+                            value: (15 * 60).to_string(),
                         }),
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "METER_VALUES_ALIGNED_ADDITIONAL_DATA".to_string(),
@@ -416,18 +432,14 @@ impl OcppInterface {
                         }),
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "METER_VALUES_SAMPLED_ADDITIONAL_DATA".to_string(),
-                            // No MID for my CP
-                            value: "DPM.Energy.Active.Import.Register, DPM.Power.Active.Import, DPM.Voltage.L1"
-                                .to_string(),
+                            // No MID for my CP, not really interested in Active Import Energy
+                            value: "DPM.Power.Active.Import, DPM.Voltage.L1".to_string(),
+                        }),
+                        Action::ChangeConfiguration(call::ChangeConfiguration {
+                            key: "METER_VALUE_SAMPLE_ADDITIONAL_INTERVAL".to_string(),
+                            value: (2 * 60 + 30).to_string(),
                         }),
                     ]
-                }
-                SetMeterValueAlignedInterval(interval) => {
-                    info!(interval, "<< setting meter value clock aligned");
-                    vec![Action::ChangeConfiguration(call::ChangeConfiguration {
-                        key: "ClockAlignedDataInterval".to_string(),
-                        value: interval.to_string(),
-                    })]
                 }
                 SetServerAddress(address) => {
                     info!(address, "<< setting server");
@@ -498,10 +510,9 @@ pub enum CommandToChargingPoint {
     // queues the SetChargingProfile, the same way the CLI does. No OCPP call
     // is involved here either.
     SetChargingPlan(ChargingPlan),
-    ResetMeterValueConfiguration,
+    ResetDefaultMetricsConfig,
     SetChargingSchedule(ChargingSchedule),
-    SetMeterValueConfiguration,
-    SetMeterValueAlignedInterval(u16),
+    SetChargeSystemMetricsConfig,
     SetServerAddress(String),
     StopTransaction,
 }

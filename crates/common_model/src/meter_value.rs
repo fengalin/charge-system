@@ -51,12 +51,8 @@ impl std::fmt::Display for MeterValueSelection {
             .temperature
             .map_or(String::from("-"), |v| format!("{v:.0} °C"));
         f.write_fmt(format_args!(
-            "ts: {}, energy: {}, power: {}, L1: {}, temp.: {}",
+            "ts: {}, energy: {energy}, power: {power}, L1: {voltage}, temp.: {temp}",
             self.ts.to_utc().with_timezone(&chrono::Local),
-            energy,
-            power,
-            voltage,
-            temp,
         ))
     }
 }

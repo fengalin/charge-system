@@ -145,18 +145,16 @@ pub async fn set_init_soc(soc: f32) -> Result<(), String> {
         .map(|_| ())
 }
 
-#[derive(Clone, Copy, serde::Serialize)]
-struct SetInterval {
-    interval: u16,
+pub async fn set_metrics_config() -> Result<(), String> {
+    post_empty("/api/cp/set_metrics_config").await.map(|_| ())
 }
 
-pub async fn set_meter_value_interval(interval: u16) -> Result<(), String> {
-    post_json(
-        "/api/cp/set_meter_value_interval",
-        &SetInterval { interval },
-    )
-    .await
-    .map(|_| ())
+pub async fn reset_metrics_config() -> Result<(), String> {
+    post_empty("/api/cp/reset_metrics_config").await.map(|_| ())
+}
+
+pub async fn get_configuration() -> Result<(), String> {
+    post_empty("/api/cp/get_configuration").await.map(|_| ())
 }
 
 pub async fn stop_plan() -> Result<(), String> {
