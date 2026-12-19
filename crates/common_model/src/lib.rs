@@ -11,7 +11,7 @@
 //! what is pertinent to the web app itself.
 //!
 //! Intentionally OCPP-agnostic at the type level: the OCPP-specific conversions
-//! are behind the `ocpp` feature and are only compiled on the server — never in
+//! are behind the `server` feature and are only compiled on the server — never in
 //! the WASM front end nor on the UNIX-socket.
 
 pub mod bms;

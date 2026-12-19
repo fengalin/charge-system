@@ -1,11 +1,26 @@
 //! Hand-rolled canvas line plotter (replaces Chart.js).
 //!
-//! One chart per enabled metric, ported 1:1 from the old `charts.ts`:
-//! linear epoch-ms x axis, bucketed downsample to <= 700 points,
-//! spanGaps (a missing value breaks the line), fixed colors, `beginAtZero`
-//! (+ suggested max ~8 kW) for power. Redraws are event-driven (SSE sample,
-//! tab switch, window resize — there is no periodic tick); canvas backing
-//! stores are scaled by `devicePixelRatio` for crisp lines.
+//! One chart per enabled metric key. A key whose samples exist from both
+//! sources (power, voltage) draws **two series on the same chart** — the CP
+//! (`MeterValues`) and the mains (`DpmData`) — on a shared time and y
+//! axis, with a click-to-hide legend. The scrub tooltip snaps to the nearest
+//! *timestamp* (vertical crosshair) and lists every visible series' value at
+//! that instant (a series with no sample within the snap radius gets no
+//! row), so a tap never has to guess which series was meant. The popup
+//! survives data redraws: it re-snaps and updates instead of being wiped.
+//!
+//! Linear epoch-ms x axis, per-series bucketed downsample to <= 700 points
+//! (each source is downsampled separately — bucketing the mixed buffer would
+//! average CP and mains values into fiction), adaptive spanGaps (the
+//! gap threshold scales with the cadence — uniformly sparse data still
+//! draws a line, true outages break it — and samples isolated on both
+//! sides get a dot, so sparse data never renders blank), fixed per-series
+//! colors, y scale following the plotted period's data range (headroom on
+//! both ends — no zero pinning, no fixed ceiling) with nice 1/2/5 tick
+//! steps and matching label precision. Redraws are event-driven (SSE
+//! sample, tab switch,
+//! window resize — there is no periodic tick); canvas backing stores are
+//! scaled by `devicePixelRatio` for crisp lines.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -14,7 +29,7 @@ use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, MouseEvent, PointerEvent};
 
-use charge_system_common_model::MeterValueSelection;
+use charge_system_common_model::{MetricSource, Metrics};
 
 use super::dom;
 use super::state;
@@ -26,19 +41,18 @@ const TICKS: i32 = 6;
 /// Windows wider than this show weekday info on the x axis (the short
 /// weekday at 0:00) instead of `HH:MM` everywhere.
 const DAY_MS: i64 = 86_400_000;
-/// Pointer within this many css px of a data point snaps to it (scrub).
+/// Pointer within this many css px of a sample's x snaps the crosshair to it.
 const SNAP_PX: f64 = 18.0;
 /// Horizontal touch travel (css px) beyond which the chart lets the gesture
 /// go (it is the tab-switch swipe, handled in `ui`).
 const TOUCH_SWIPE_PX: f64 = 16.0;
 /// X-axis slack added at both ends of the window (ms).
 const X_SLACK_MS: i64 = 60_000;
-/// A time jump larger than this between points breaks the line (spanGaps).
-/// Note: inferred from a gap because `None` values are pre-filtered — if the
-/// meter interval ever exceeds this, the line would break spuriously.
+/// Minimum span-gap threshold (ms). The effective threshold is adaptive —
+/// see `gap_threshold_ms` — so uniformly sparse data still draws a line
+/// while true outages break it.
 const SPAN_GAP_MS: i64 = 3 * 60_000;
-/// Fractional y headroom added above (and below, unless `begin_at_zero`) the
-/// data range.
+/// Fractional y headroom added on both ends of the data range.
 const Y_HEADROOM: f64 = 0.08;
 
 /// Canvas insets (css px): room for y tick labels / x tick labels.
@@ -54,28 +68,43 @@ const MIN_BOX_PX: f64 = 16.0;
 /// Box padding (css px) subtracted from the box size to get the canvas size.
 const BOX_PAD_PX: f64 = 16.0;
 
-/// Metric definition. `value_of` returns the *display* value (kW / kWh / V /
-/// °C) or `None` when the sample carries no such field. `integer` marks
-/// metrics whose values are whole numbers in practice (voltage, temperature):
-/// their y ticks and tooltips show no decimal places.
+/// How a metric's values are aggregated inside a downsample bucket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Aggregate {
+    /// Mean of the bucket (power, voltage, temperature).
+    Average,
+    /// Last value of the bucket (cumulative counters: energy).
+    Last,
+}
+
+/// One plottable series of a metric chart: which source it reads, and its
+/// display identity (legend label + line color).
+#[derive(Clone, Copy)]
+pub struct SeriesDef {
+    pub source: MetricSource,
+    pub label: &'static str,
+    pub color: &'static str,
+}
+
+/// Metric definition (one chart, one toggle). `integer` marks metrics whose
+/// values are whole numbers in practice (voltage, temperature): their y
+/// ticks and tooltips show no decimal places.
 #[derive(Clone, Copy)]
 pub struct MetricDef {
     pub key: &'static str,
     pub label: &'static str,
     pub unit: &'static str,
-    pub color: &'static str,
-    pub begin_at_zero: bool,
-    pub suggested_max: Option<f64>,
     pub integer: bool,
+    pub aggregate: Aggregate,
+    /// The series drawn on this chart, in legend and draw order. Keys with
+    /// samples from both sources (power, voltage) list **mains first, CP
+    /// last**: the CP line is drawn on top, so the series the user cares
+    /// about is never covered (mains power/voltage always run >= the
+    /// CP's — the mains counter feeds the CP — so the two run close).
+    pub series: &'static [SeriesDef],
 }
 
 impl MetricDef {
-    /// The display value of metric `key` in a sample, if present. Delegates
-    /// to the single implementation in `state::metric_value_of`.
-    pub fn value_of(key: &str, m: &MeterValueSelection) -> Option<f64> {
-        state::metric_value_of(key, m)
-    }
-
     /// Tooltip value format: whole numbers for `integer` metrics, 3 decimals
     /// otherwise.
     pub fn fmt_value(&self, v: f64) -> String {
@@ -92,37 +121,67 @@ pub const METRICS: &[MetricDef] = &[
         key: "power",
         label: "Power",
         unit: "kW",
-        color: "#4cc38a",
-        begin_at_zero: true,
-        suggested_max: Some(8.0),
         integer: false,
+        aggregate: Aggregate::Average,
+        series: &[
+            // Color families follow the data origin, not the metric: the CP
+            // is warm (orange power, yellow voltage), the mains cool
+            // (green power, purple voltage) — so similar hues never mean
+            // opposite origins across charts.
+            SeriesDef {
+                source: MetricSource::DpmData,
+                label: "Mains",
+                color: "#4cc38a",
+            },
+            SeriesDef {
+                source: MetricSource::MeterValues,
+                label: "CP",
+                color: "#f2994a",
+            },
+        ],
     },
     MetricDef {
         key: "temp",
         label: "Temperature",
         unit: "\u{00b0}C",
-        color: "#e0705a",
-        begin_at_zero: false,
-        suggested_max: None,
         integer: true,
+        aggregate: Aggregate::Average,
+        series: &[SeriesDef {
+            source: MetricSource::MeterValues,
+            label: "CP",
+            color: "#e0705a",
+        }],
     },
     MetricDef {
         key: "voltage",
         label: "Voltage",
         unit: "V",
-        color: "#e6b45a",
-        begin_at_zero: false,
-        suggested_max: None,
         integer: true,
+        aggregate: Aggregate::Average,
+        series: &[
+            SeriesDef {
+                source: MetricSource::DpmData,
+                label: "Mains",
+                color: "#c58af0",
+            },
+            SeriesDef {
+                source: MetricSource::MeterValues,
+                label: "CP",
+                color: "#e6b45a",
+            },
+        ],
     },
     MetricDef {
         key: "energy",
         label: "Energy",
         unit: "kWh",
-        color: "#5aa9e6",
-        begin_at_zero: false,
-        suggested_max: None,
         integer: false,
+        aggregate: Aggregate::Last,
+        series: &[SeriesDef {
+            source: MetricSource::MeterValues,
+            label: "CP",
+            color: "#5aa9e6",
+        }],
     },
 ];
 
@@ -130,12 +189,18 @@ pub const METRICS: &[MetricDef] = &[
 // `thread_local` needs no `unsafe Sync` wrapper; access it only through the
 // scoped `with_charts` / `with_charts_ref` helpers (a nested `borrow_mut`
 // would panic and wedge the `RefCell`).
+
+/// Downsampled `(ts, value)` points of every series, keyed by
+/// (metric key, source).
+type SeriesMap = HashMap<(String, MetricSource), Vec<(i64, f64)>>;
+
 thread_local! {
     static CHARTS: RefCell<HashMap<String, Chart>> = RefCell::new(HashMap::new());
-    /// The last downsampled series + window computed by `sync`/`redraw_all`,
-    /// reused by the pointer scrub (which runs per `pointermove` and must not
-    /// re-clone + re-downsample the samples every time).
-    static LAST_DS: RefCell<Option<(Vec<MeterValueSelection>, i64)>> = const { RefCell::new(None) };
+    /// The last per-series downsampled points + window computed by
+    /// `sync`/`redraw_all`, reused by the pointer scrub (which runs per
+    /// `pointermove` and must not re-extract + re-downsample the samples
+    /// every time). Keyed by (metric key, source).
+    static LAST_DS: RefCell<Option<(SeriesMap, i64)>> = const { RefCell::new(None) };
 }
 
 fn with_charts<R>(f: impl FnOnce(&mut HashMap<String, Chart>) -> R) -> R {
@@ -147,7 +212,7 @@ fn with_charts_ref<R>(f: impl FnOnce(&HashMap<String, Chart>) -> R) -> R {
 }
 
 /// Publish the downsampled series the charts were last drawn from.
-fn set_last_ds(ds: Vec<MeterValueSelection>, window: i64) {
+fn set_last_ds(ds: SeriesMap, window: i64) {
     LAST_DS.with(|c| *c.borrow_mut() = Some((ds, window)));
 }
 
@@ -156,24 +221,31 @@ struct Chart {
     dpr: f64,
     css_w: f64,
     css_h: f64,
+    /// Canvas origin within the positioned chart box's padding box. The
+    /// absolutely positioned tooltip/crosshair use that coordinate space,
+    /// while their plotting coordinates are canvas-relative.
+    overlay_x: f64,
+    overlay_y: f64,
     /// X scale of the last draw (plot-area left/right edges in css px).
     xmin: i64,
     xmax: i64,
     plot_l: f64,
     plot_r: f64,
-    /// Y scale of the last draw, in css px (for the tooltip's y position).
+    /// Y scale of the last draw, in css px (for the crosshair span).
     plot_t: f64,
     plot_b: f64,
     ymin: f64,
     ymax: f64,
-    /// Scrub popup: shown while a pointer is on the chart (hover or press).
+    /// Scrub popup + crosshair: shown while a pointer is on the chart
+    /// (hover or press).
     tip: HtmlElement,
-    tip_ts: i64,
-    tip_val: f64,
-    /// X (css px, canvas-relative) of the point the tooltip is pinned to
-    /// (`-1` when the tooltip is not up). Used to tell a tap on the pinned
-    /// point (toggle off) from a tap near another point (toggle to it).
+    xhair: HtmlElement,
+    /// X (css px, canvas-relative) of the crosshair the tooltip is pinned
+    /// to (`-1` when the tooltip is not up). Used to detect a touch starting
+    /// on the pinned crosshair so pointer-down does not move it.
     tip_px: f64,
+    /// Series the user hid through the legend (neither drawn nor in the tip).
+    hidden_series: Vec<MetricSource>,
     /// Pointer id of the touch currently held on this chart (`0` = none).
     touch_id: i32,
     /// clientX (css px, canvas-relative) of the touch `pointerdown`.
@@ -193,27 +265,75 @@ enum PointerKind {
 
 impl Chart {
     /// Create the `chart-wrap`/`chart-box`/canvas DOM (same shape the old TS
-    /// built) and size the backing store to the box.
-    fn new(key: &str, label: &str) -> Self {
+    /// built), plus the title/legend header, crosshair, and tooltip, and size
+    /// the backing store to the box. Multi-series legends share the title row
+    /// to keep the charts compact on phones.
+    fn new(m: &MetricDef) -> Self {
         let host = dom::el_html("charts");
         let wrap = dom::create("div");
         dom::add_class(&wrap, "chart-wrap");
-        wrap.set_id(&format!("chart-{key}"));
+        wrap.set_id(&format!("chart-{}", m.key));
+        let header = dom::create("div");
+        dom::add_class(&header, "chart-header");
         let h = dom::create("h3");
-        dom::set_text(&h, label);
+        dom::set_text(&h, &format!("{} ({})", m.label, m.unit));
+        header.append_child(&h).expect("append title");
+
+        // Legend: one click-to-hide entry per series. Single-series charts
+        // skip it — the title already says what the line is.
+        let legend = dom::create("div");
+        dom::add_class(&legend, "chart-legend");
+        for ser in m.series {
+            let item = dom::create("span");
+            dom::add_class(&item, "chart-legend-item");
+            let dot = dom::create("span");
+            dom::add_class(&dot, "dot");
+            dom::set_style(&dot, "background", ser.color);
+            let label = dom::create("span");
+            dom::set_text(&label, ser.label);
+            item.append_child(&dot).expect("append dot");
+            item.append_child(&label).expect("append label");
+            let item2 = item.clone();
+            let key = m.key.to_string();
+            let source = ser.source;
+            dom::add_listener(&item, "click", move |_e| {
+                with_charts(|charts| {
+                    if let Some(chart) = charts.get_mut(&key) {
+                        if chart.hidden_series.contains(&source) {
+                            chart.hidden_series.retain(|s| *s != source);
+                            dom::remove_class(&item2, "off");
+                        } else {
+                            chart.hidden_series.push(source);
+                            dom::add_class(&item2, "off");
+                        }
+                    }
+                });
+                // Redraw with the new visibility (cheap: event-driven).
+                sync();
+            });
+            legend.append_child(&item).expect("append legend item");
+        }
+
         let chart_box = dom::create("div");
         dom::add_class(&chart_box, "chart-box");
         let canvas: HtmlCanvasElement = dom::create("canvas").dyn_into().expect("canvas");
         // The pointer-scrub handlers derive the metric key from the canvas id
         // (`chart-<key>`), so the canvas itself must carry it (not just the
         // wrapper).
-        canvas.set_id(&format!("chart-{key}"));
+        canvas.set_id(&format!("chart-{}", m.key));
+        let xhair: HtmlElement = dom::create("div").dyn_into().expect("xhair div");
+        dom::add_class(&xhair, "chart-xhair");
+        dom::add_class(&xhair, "hidden");
         let tip: HtmlElement = dom::create("div").dyn_into().expect("tip div");
         dom::add_class(&tip, "chart-tip");
         dom::add_class(&tip, "hidden");
         chart_box.append_child(&canvas).expect("append canvas");
+        chart_box.append_child(&xhair).expect("append xhair");
         chart_box.append_child(&tip).expect("append tip");
-        wrap.append_child(&h).expect("append h3");
+        if m.series.len() > 1 {
+            header.append_child(&legend).expect("append legend");
+        }
+        wrap.append_child(&header).expect("append header");
         wrap.append_child(&chart_box).expect("append box");
         host.append_child(&wrap).expect("append wrap");
 
@@ -223,6 +343,8 @@ impl Chart {
             dpr,
             css_w: 0.0,
             css_h: 0.0,
+            overlay_x: 0.0,
+            overlay_y: 0.0,
             xmin: 0,
             xmax: 0,
             plot_l: 0.0,
@@ -232,9 +354,9 @@ impl Chart {
             ymin: 0.0,
             ymax: 0.0,
             tip,
-            tip_ts: 0,
-            tip_val: 0.0,
+            xhair,
             tip_px: -1.0,
+            hidden_series: Vec::new(),
             touch_id: 0,
             touch_x: 0.0,
         };
@@ -250,6 +372,12 @@ impl Chart {
             None => return,
         };
         let r = chart_box.get_bounding_client_rect();
+        // `offsetLeft/Top` are relative to the positioned chart box and
+        // exclude its border, matching the absolute overlays' containing
+        // block (the padding box). Bounding-rect subtraction would include
+        // the border and shift the overlays by that extra pixel.
+        self.overlay_x = self.canvas.offset_left() as f64;
+        self.overlay_y = self.canvas.offset_top() as f64;
         if r.width() > 0.0 {
             self.css_w = (r.width().max(MIN_BOX_PX) - BOX_PAD_PX).max(MIN_CSS_W);
             self.css_h = (r.height().max(MIN_BOX_PX) - BOX_PAD_PX).max(MIN_CSS_H);
@@ -275,11 +403,12 @@ impl Chart {
     }
 
     /// Pointer/touch scrubbing: hover (mouse) or press/slide (touch) on the
-    /// chart to snap to the nearest data point and read its value + timestamp
-    /// in the `.chart-tip` popup. A touch tap *toggles* the popup: it shows
-    /// while touching and stays pinned after the finger lifts, so the user
-    /// can read it; touching the chart again closes it. Vertical page
-    /// scrolling stays working (`touch-action: pan-y`).
+    /// chart to snap the crosshair to the nearest sample instant and read
+    /// every visible series' value there in the `.chart-tip` popup. A touch
+    /// tap shows the popup and leaves it pinned after the finger lifts, so
+    /// the user can read it. Touching an axis away from any sample dismisses
+    /// the pin; a repeated tap on the crosshair does not toggle it closed.
+    /// Vertical page scrolling stays working (`touch-action: pan-y`).
     fn attach_pointer_events(&mut self) {
         // `setPointerCapture`/`releasePointerCapture` are plain methods on
         // `EventTarget` (the capture target is `this`), so call them directly.
@@ -307,10 +436,9 @@ impl Chart {
                 let is_touch = p.pointer_type() == "touch";
                 match kind {
                     PointerKind::Down => {
-                        // Touch toggle: with the tooltip up, a tap on the
-                        // pinned point closes it, while a tap elsewhere scrubs
-                        // to the new point (below); with it hidden, the touch
-                        // is recorded for scrubbing.
+                        // Touch: avoid an immediate scrub when the press
+                        // starts on the pinned crosshair; other presses scrub
+                        // to a new instant.
                         let mut scrub = true;
                         if is_touch {
                             let me = e.unchecked_ref::<web_sys::MouseEvent>();
@@ -327,7 +455,8 @@ impl Chart {
                                     if !chart.tip.class_list().contains("hidden")
                                         && (chart.tip_px - x).abs() <= TOUCH_SWIPE_PX
                                     {
-                                        // Tap on the pinned point: close it.
+                                        // Keep the existing pin on pointer-down;
+                                        // pointer-up leaves it pinned.
                                         scrub = false;
                                     }
                                 }
@@ -389,13 +518,11 @@ impl Chart {
         }
     }
 
-    /// Pointer/touch scrubbing: hover (mouse) or press/slide (touch) on the
-    /// chart to snap to the nearest data point and read its value + timestamp
-    /// in the `.chart-tip` popup. A horizontal touch swipe is left alone (it
-    /// is the tab-switch gesture, handled in `ui`); vertical page scrolling
-    /// stays working via `touch-action: pan-y` on the page. The touch tap
-    /// toggle (pin on release, close on re-touch) lives in the `pointerdown`/
-    /// `pointerup` handlers above.
+    /// Pointer/touch scrubbing: extract the canvas-x from the event, leave
+    /// horizontal touch swipes alone (they are the tab-switch gesture,
+    /// handled in `ui`; vertical page scrolling stays working via
+    /// `touch-action: pan-y` on the page), and delegate to `show_tip`.
+    /// Touch pinning lives in the `pointerdown`/`pointerup` handlers above.
     fn scrub(canvas: &HtmlCanvasElement, e: &web_sys::Event) {
         let p = e.unchecked_ref::<PointerEvent>();
         let ptype = p.pointer_type();
@@ -406,20 +533,37 @@ impl Chart {
             .unwrap_or_default()
             .to_string();
         let rect = canvas.get_bounding_client_rect();
-        // `MouseEvent` exposes `client_x`/`client_y` directly (same event).
+        // `MouseEvent` exposes `client_x` directly (same event).
         let x = m.client_x() as f64 - rect.left();
-        let y = m.client_y() as f64 - rect.top();
+        // A horizontal touch swipe is the tab-switch gesture
+        // (ui::init_swipe); let it go instead of scrubbing. `touch_x` is
+        // the touch-down position (recorded on `pointerdown`).
+        let swipe = with_charts(|charts| {
+            charts.get(&key).is_some_and(|chart| {
+                ptype != "mouse"
+                    && chart.touch_id == p.pointer_id()
+                    && (x - chart.touch_x).abs() > TOUCH_SWIPE_PX
+            })
+        });
+        if swipe {
+            return;
+        }
+        Chart::show_tip(&key, x, ptype != "mouse");
+    }
+
+    /// Show (or refresh) the scrub popup + crosshair at canvas-x `x`: snap
+    /// to the nearest sample *instant* across the chart's visible series
+    /// (x distance only) and list every visible series' value at that
+    /// instant in the popup — with several series on one chart, picking
+    /// "the closest point" would be ambiguous exactly where the lines
+    /// cross. `require_snap` (touch) hides the popup when no sample is
+    /// within `SNAP_PX`, so a stray swipe doesn't pin it; the mouse snaps
+    /// from any distance. Also called after every redraw with the pinned
+    /// x (`refresh_pinned_tips`), so a data refresh updates the popup
+    /// instead of wiping it.
+    fn show_tip(key: &str, x: f64, require_snap: bool) {
         let scales = with_charts(|charts| {
-            let chart = charts.get_mut(&key)?;
-            // A horizontal touch swipe is the tab-switch gesture
-            // (ui::init_swipe); let it go instead of scrubbing. `touch_x` is
-            // the touch-down position (recorded on `pointerdown`).
-            if ptype != "mouse" && chart.touch_id == p.pointer_id() {
-                let adx = (x - chart.touch_x).abs();
-                if adx > TOUCH_SWIPE_PX {
-                    return None;
-                }
-            }
+            let chart = charts.get(key)?;
             Some((
                 chart.xmin,
                 chart.xmax,
@@ -427,98 +571,137 @@ impl Chart {
                 chart.plot_r,
                 chart.plot_t,
                 chart.plot_b,
-                chart.ymin,
-                chart.ymax,
                 chart.css_w,
                 chart.css_h,
+                chart.hidden_series.clone(),
             ))
         });
-        let Some((xmin, xmax, plot_l, plot_r, plot_t, plot_b, ymin, ymax, css_w, css_h)) = scales
+        let Some((xmin, xmax, plot_l, plot_r, plot_t, plot_b, css_w, css_h, hidden)) = scales
         else {
             return;
         };
         if plot_r <= plot_l {
             return;
         }
-        // Nearest sample by rendered position: reuse the downsampled series
-        // cached by `sync` (no per-move clone + downsample).
+        // Nearest sample instant across the visible series, reusing the
+        // downsampled points cached by `sync` (no per-move re-extraction).
         let best = LAST_DS.with(|c| {
             let g = c.borrow();
             let (ds, window) = g.as_ref()?;
-            let metric = METRICS.iter().find(|m| m.key == key.as_str())?;
-            // Same y transform the chart renders with, so the selected point is
-            // the one whose rendered position is closest to the pointer (2D
-            // spatial proximity, not abscissa only).
-            let y_of = |v: f64| {
-                if ymax == ymin {
-                    (plot_t + plot_b) / 2.0
-                } else {
-                    plot_t + (ymax - v) / (ymax - ymin) * (plot_b - plot_t)
+            let metric = METRICS.iter().find(|m| m.key == key)?;
+            let mut best: Option<(f64, i64)> = None;
+            for ser in metric.series {
+                if hidden.contains(&ser.source) {
+                    continue;
                 }
-            };
-            let mut best: Option<(f64, i64, f64)> = None;
-            for s in ds.iter() {
-                if let Some(v) = MetricDef::value_of(metric.key, s) {
-                    let px = x_of_t(plot_l, plot_r, xmin, xmax, s.ts.0);
-                    let py = y_of(v);
-                    let d = (px - x).hypot(py - y);
-                    if best.is_none_or(|(bd, _, _)| d < bd) {
-                        best = Some((d, s.ts.0, v));
+                let Some(points) = ds.get(&(key.to_string(), ser.source)) else {
+                    continue;
+                };
+                for (t, _) in points {
+                    let px = x_of_t(plot_l, plot_r, xmin, xmax, *t);
+                    let d = (px - x).abs();
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, *t));
                     }
                 }
             }
-            best.map(|(d, ts, v)| (d, ts, v, *window))
+            best.map(|(d, ts)| (d, ts, *window))
         });
-        let Some((d, ts, v, window)) = best else {
-            Chart::hide_tip(&key);
+        let Some((d, ts, window)) = best else {
+            Chart::hide_tip(key);
             return;
         };
-
-        if d > SNAP_PX && ptype != "mouse" {
+        if d > SNAP_PX && require_snap {
             // Touch: require a snap so a stray swipe doesn't pin the tip.
-            Chart::hide_tip(&key);
+            Chart::hide_tip(key);
             return;
         }
         let px = x_of_t(plot_l, plot_r, xmin, xmax, ts);
         let with_wd = window > DAY_MS;
-        let Some(metric) = METRICS.iter().find(|m| m.key == key.as_str()) else {
+        let Some(metric) = METRICS.iter().find(|m| m.key == key) else {
             return;
         };
-        let y_of = |v: f64| {
-            if ymax == ymin {
-                (plot_t + plot_b) / 2.0
-            } else {
-                plot_t + (ymax - v) / (ymax - ymin) * (plot_b - plot_t)
-            }
-        };
-        let py = y_of(v);
-        let tip_html = format!(
-            "<span class=\"tip-val\">{val} {}</span><br><span class=\"tip-time\">{t}</span>",
-            metric.unit,
-            val = metric.fmt_value(v),
-            t = state::fmt_chart_time(ts, with_wd),
-        );
-        let tip_left = (px).clamp(30.0, css_w - 30.0);
-        // Pin the popup to the data point (like the old Chart.js tooltip): a
-        // few css px above it, or just below it when it would clip the top of
-        // the box.
-        let tip_top = if py < 44.0 {
-            (py + 10.0).max(2.0)
-        } else {
-            (py - 8.0).max(2.0)
-        };
-        let tip_top = tip_top.min((css_h - 4.0).max(2.0));
-        with_charts(|charts| {
-            let Some(chart) = charts.get_mut(&key) else {
+        // One row per visible series that actually has a sample at the
+        // crosshair instant (within the snap radius). An unbounded
+        // nearest-sample lookup read values from far away — e.g. the CP's
+        // first charging sample (7 kW) while scrubbing the idle period
+        // before it, where the CP reports 0 (or nothing at all).
+        let mut rows = String::new();
+        LAST_DS.with(|c| {
+            let g = c.borrow();
+            let Some((ds, _)) = g.as_ref() else {
                 return;
             };
-            chart.tip_ts = ts;
-            chart.tip_val = v;
+            for ser in metric.series {
+                if hidden.contains(&ser.source) {
+                    continue;
+                }
+                let Some(points) = ds.get(&(key.to_string(), ser.source)) else {
+                    continue;
+                };
+                let Some(&(t_near, v)) = points.iter().min_by_key(|(t, _)| t.abs_diff(ts)) else {
+                    continue;
+                };
+                if (x_of_t(plot_l, plot_r, xmin, xmax, t_near) - px).abs() > SNAP_PX {
+                    // No sample of this series near the crosshair instant:
+                    // no row rather than a value read from far away.
+                    continue;
+                }
+                rows.push_str(&format!(
+                    "<span class=\"tip-series\"><span class=\"dot\" style=\"background:{}\"></span>{} <span class=\"tip-val\">{} {}</span></span><br>",
+                    ser.color,
+                    ser.label,
+                    metric.fmt_value(v),
+                    metric.unit
+                ));
+            }
+        });
+        if rows.is_empty() {
+            Chart::hide_tip(key);
+            return;
+        }
+        let tip_html = format!(
+            "<span class=\"tip-time\">{}</span><br>{rows}",
+            state::fmt_chart_time(ts, with_wd),
+        );
+        let tip_left = px.clamp(30.0, css_w - 30.0);
+        // Pin the popup to the top of the plot area, horizontally on the
+        // crosshair (clamped so it never clips the box edges).
+        let tip_top = (plot_t + 2.0).min((css_h - 4.0).max(2.0));
+        with_charts(|charts| {
+            let Some(chart) = charts.get_mut(key) else {
+                return;
+            };
             chart.tip_px = px;
             dom::set_inner_html(&chart.tip, &tip_html);
-            dom::set_style(&chart.tip, "left", &format!("{:.0}px", tip_left));
-            dom::set_style(&chart.tip, "top", &format!("{:.0}px", tip_top));
+            dom::set_style(
+                &chart.tip,
+                "left",
+                &format!("{:.0}px", tip_left + chart.overlay_x),
+            );
+            dom::set_style(
+                &chart.tip,
+                "top",
+                &format!("{:.0}px", tip_top + chart.overlay_y),
+            );
             dom::remove_class(&chart.tip, "hidden");
+            // Crosshair at the snapped instant, spanning the plot area.
+            dom::set_style(
+                &chart.xhair,
+                "left",
+                &format!("{:.0}px", px + chart.overlay_x),
+            );
+            dom::set_style(
+                &chart.xhair,
+                "top",
+                &format!("{:.0}px", plot_t + chart.overlay_y),
+            );
+            dom::set_style(
+                &chart.xhair,
+                "height",
+                &format!("{:.0}px", (plot_b - plot_t).max(0.0)),
+            );
+            dom::remove_class(&chart.xhair, "hidden");
         });
     }
 
@@ -526,6 +709,7 @@ impl Chart {
         with_charts(|charts| {
             if let Some(chart) = charts.get_mut(key) {
                 dom::add_class(&chart.tip, "hidden");
+                dom::add_class(&chart.xhair, "hidden");
                 chart.tip_px = -1.0;
             }
         });
@@ -535,13 +719,17 @@ impl Chart {
 /// Auto-enable/disable metrics that the user has not explicitly toggled:
 /// a metric with no data in the current window is hidden (its toggle button
 /// is unchecked too), and one with data is shown. A user-toggled metric is
-/// left as the user set it.
+/// left as the user set it. With several series per key, *any* series with
+/// data keeps the key enabled.
 fn auto_enable() {
     for m in METRICS {
         if state::user_toggled(m.key) {
             continue;
         }
-        let on = state::has_data(m.key);
+        let on = m
+            .series
+            .iter()
+            .any(|ser| state::has_data(m.key, ser.source));
         if on != state::is_enabled(m.key) {
             state::set_enabled(m.key, on);
             // `metric-toggles` is an element *id*, not a class (`class="seg"`).
@@ -585,99 +773,140 @@ fn drop_disabled() {
     });
 }
 
+/// Re-show every pinned scrub popup against the freshly drawn data: a data
+/// refresh (SSE sample, resize) redraws the canvases and must not wipe the
+/// popup the user is reading — it re-snaps to the new nearest instant and
+/// updates the values instead. Runs after `set_last_ds`, outside any
+/// `with_charts` borrow (`show_tip` takes its own).
+fn refresh_pinned_tips() {
+    let pinned: Vec<(String, f64)> = with_charts_ref(|charts| {
+        charts
+            .iter()
+            .filter(|(_, ch)| ch.tip_px >= 0.0)
+            .map(|(k, ch)| (k.clone(), ch.tip_px))
+            .collect()
+    });
+    for (key, px) in pinned {
+        Chart::show_tip(&key, px, false);
+    }
+}
+
 /// Hide every chart's tooltip (e.g. when the charts are no longer
 /// visible): a tooltip pinned by a touch tap must not survive a tab switch.
 pub fn hide_all_tips() {
     with_charts(|charts| {
         for ch in charts.values_mut() {
             dom::add_class(&ch.tip, "hidden");
+            dom::add_class(&ch.xhair, "hidden");
             ch.tip_px = -1.0;
         }
     });
+}
+
+/// Extract + downsample every series of `metrics` from the current sample
+/// buffer, keyed by (metric key, source). Each source is downsampled
+/// separately: bucketing the mixed buffer would average CP and mains
+/// values into fiction.
+fn extract_series(metrics: &[&MetricDef]) -> SeriesMap {
+    state::with_state(|s| extract_series_from(&s.metrics, metrics))
+}
+
+fn extract_series_from(samples: &[Metrics], metrics: &[&MetricDef]) -> SeriesMap {
+    let mut ds = HashMap::new();
+    for m in metrics {
+        for ser in m.series {
+            let raw: Vec<(i64, f64)> = samples
+                .iter()
+                .filter_map(|sample| {
+                    state::metric_value_of(m.key, ser.source, sample).map(|v| (sample.ts().0, v))
+                })
+                .collect();
+            if raw.is_empty() {
+                continue;
+            }
+            ds.insert(
+                (m.key.to_string(), ser.source),
+                downsample_pairs(&raw, MAX_POINTS, m.aggregate).into_owned(),
+            );
+        }
+    }
+    ds
+}
+
+/// Bucketed downsample of a `(ts, value)` series to <= `max` points: per
+/// bucket, the mean (`Aggregate::Average`) or the last value
+/// (`Aggregate::Last`, for cumulative counters like energy). Borrows when no
+/// bucketing is needed (no copy on the common path).
+fn downsample_pairs<'a>(
+    data: &'a [(i64, f64)],
+    max: usize,
+    agg: Aggregate,
+) -> Cow<'a, [(i64, f64)]> {
+    if data.len() <= max {
+        return Cow::Borrowed(data);
+    }
+    let bucket = data.len().div_ceil(max);
+    let mut out = Vec::with_capacity(data.len() / bucket + 1);
+    for part in data.chunks(bucket) {
+        let last = *part.last().expect("chunk non-empty");
+        let v = match agg {
+            Aggregate::Last => last.1,
+            Aggregate::Average => part.iter().map(|p| p.1).sum::<f64>() / part.len() as f64,
+        };
+        out.push((last.0, v));
+    }
+    Cow::Owned(out)
 }
 
 /// (Re)draw every enabled chart from the current sample window.
 pub fn sync() {
     auto_enable();
     drop_disabled();
-    // Downsample once per sync (not once per chart / per clone). DPM
-    // samples ride along in the buffer but are not rendered yet: extract
-    // the CP's meter values only.
-    state::with_state(|s| {
-        let mv: Vec<MeterValueSelection> =
-            s.metrics.iter().filter_map(state::mv_of).cloned().collect();
-        let ds = downsample(&mv, MAX_POINTS).into_owned();
-        set_last_ds(ds, s.window);
-    });
-    let empty = LAST_DS.with(|c| c.borrow().as_ref().is_none_or(|(ds, _)| ds.is_empty()));
-    if empty {
-        return;
-    }
-    for m in METRICS {
-        if !state::is_enabled(m.key) {
+    let enabled: Vec<&MetricDef> = METRICS
+        .iter()
+        .filter(|m| state::is_enabled(m.key))
+        .collect();
+    let ds = extract_series(&enabled);
+    let window = state::with_state(|s| s.window);
+    for m in &enabled {
+        // No chart for a metric without any data point in the window.
+        let has_points = m.series.iter().any(|ser| {
+            ds.get(&(m.key.to_string(), ser.source))
+                .is_some_and(|points| !points.is_empty())
+        });
+        if !has_points {
             continue;
         }
-        LAST_DS.with(|c| {
-            let g = c.borrow();
-            let Some((ds, window)) = g.as_ref() else {
-                return;
-            };
-            let data: Vec<(i64, f64)> = ds
-                .iter()
-                .filter_map(|s| MetricDef::value_of(m.key, s).map(|y| (s.ts.0, y)))
-                .collect();
-            if data.is_empty() {
-                return;
-            }
-            let window = *window;
-            with_charts(|charts| {
-                let chart = charts
-                    .entry(m.key.to_string())
-                    .or_insert_with(|| Chart::new(m.key, &format!("{} ({})", m.label, m.unit)));
-                draw(chart, m, &data, window);
-            });
+        with_charts(|charts| {
+            let chart = charts
+                .entry(m.key.to_string())
+                .or_insert_with(|| Chart::new(m));
+            draw(chart, m, &ds, window);
         });
     }
+    set_last_ds(ds, window);
+    refresh_pinned_tips();
 }
 
 /// Redraw without (re)filtering; used on window resize.
 fn redraw_all() {
-    state::with_state(|s| {
-        let mv: Vec<MeterValueSelection> =
-            s.metrics.iter().filter_map(state::mv_of).cloned().collect();
-        let ds = downsample(&mv, MAX_POINTS).into_owned();
-        set_last_ds(ds, s.window);
-    });
-    let empty = LAST_DS.with(|c| c.borrow().as_ref().is_none_or(|(ds, _)| ds.is_empty()));
-    if empty {
-        return;
-    }
     let keys: Vec<String> = with_charts_ref(|charts| charts.keys().cloned().collect());
-    for key in keys {
-        let Some(m) = METRICS.iter().find(|m| m.key == key.as_str()) else {
-            continue;
-        };
-        LAST_DS.with(|c| {
-            let g = c.borrow();
-            let Some((ds, window)) = g.as_ref() else {
-                return;
-            };
-            let data: Vec<(i64, f64)> = ds
-                .iter()
-                .filter_map(|s| MetricDef::value_of(m.key, s).map(|y| (s.ts.0, y)))
-                .collect();
-            if data.is_empty() {
-                return;
+    let metrics: Vec<&MetricDef> = keys
+        .iter()
+        .filter_map(|k| METRICS.iter().find(|m| m.key == k.as_str()))
+        .collect();
+    let ds = extract_series(&metrics);
+    let window = state::with_state(|s| s.window);
+    for m in &metrics {
+        with_charts(|charts| {
+            if let Some(chart) = charts.get_mut(m.key) {
+                chart.resize();
+                draw(chart, m, &ds, window);
             }
-            let window = *window;
-            with_charts(|charts| {
-                if let Some(chart) = charts.get_mut(&key) {
-                    chart.resize();
-                    draw(chart, m, &data, window);
-                }
-            });
         });
     }
+    set_last_ds(ds, window);
+    refresh_pinned_tips();
 }
 
 /// Window `resize` handler (simple, mobile-friendly; no ResizeObserver).
@@ -689,49 +918,27 @@ pub fn watch_resizes() -> js_sys::Function {
     f
 }
 
-/// Bucketed downsample (ported from `charts.ts`): per bucket keep the last
-/// `ts`/`energy`, average the present `power`/`voltage`/`temperature`.
-/// Borrows when no bucketing is needed (no copy on the common path).
-pub fn downsample<'a>(
-    samples: &'a [MeterValueSelection],
-    max: usize,
-) -> Cow<'a, [MeterValueSelection]> {
-    if samples.len() <= max {
-        return Cow::Borrowed(samples);
+/// Shared y axis range for the visible series: the data min/max plus
+/// headroom on both ends. The scale fully follows the plotted period's
+/// actual range — no zero pinning, no fixed ceiling — so variations stay
+/// visible (the old zero baseline + 8 kW ceiling flattened them).
+fn y_range(data_min: f64, data_max: f64) -> (f64, f64) {
+    let mut ymin = data_min;
+    let mut ymax = data_max;
+    if ymin == ymax {
+        ymin -= 1.0;
+        ymax += 1.0;
     }
-    let bucket = samples.len().div_ceil(max);
-    let mut out = Vec::with_capacity(samples.len() / bucket + 1);
-    for part in samples.chunks(bucket) {
-        let last = part.last().expect("chunk non-empty");
-        let mut psum = 0.0;
-        let mut pn = 0;
-        let mut vsum = 0.0;
-        let mut vn = 0;
-        let mut tsum = 0.0;
-        let mut tn = 0;
-        for mv in part {
-            if let Some(p) = mv.power {
-                psum += p as f64;
-                pn += 1;
-            }
-            if let Some(v) = mv.voltage {
-                vsum += v as f64;
-                vn += 1;
-            }
-            if let Some(t) = mv.temperature {
-                tsum += t as f64;
-                tn += 1;
-            }
-        }
-        out.push(MeterValueSelection {
-            ts: last.ts,
-            energy: last.energy,
-            power: (pn > 0).then(|| (psum / pn as f64).round() as u32),
-            voltage: (vn > 0).then(|| (vsum / vn as f64).round() as u16),
-            temperature: (tn > 0).then(|| (tsum / tn as f64).round() as u16),
-        });
+    let span = ymax - ymin;
+    ymin -= span * Y_HEADROOM;
+    ymax += span * Y_HEADROOM;
+    // A constant nonnegative series must not acquire physically impossible
+    // negative ticks from the degenerate-range expansion. Normal ranges keep
+    // the fully adaptive, two-sided scale (including low-power variations).
+    if data_min == data_max && data_min >= 0.0 {
+        ymin = ymin.max(0.0);
     }
-    Cow::Owned(out)
+    (ymin, ymax)
 }
 
 /// Map a timestamp to css-px x within the plot area (shared by `draw` and
@@ -740,10 +947,89 @@ fn x_of_t(plot_l: f64, plot_r: f64, xmin: i64, xmax: i64, t: i64) -> f64 {
     if xmax == xmin {
         return plot_l;
     }
-    plot_l + (t as f64 - xmin as f64) / (xmax as f64 - xmin as f64) * (plot_r - plot_l)
+    plot_l + (t as f64 - xmin as f64) / (xmax - xmin) as f64 * (plot_r - plot_l)
 }
 
-fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
+/// Target number of y ticks across the data range (nice steps yield 3–7).
+const Y_TICK_TARGET: usize = 5;
+
+/// Nice tick step (1/2/5 × 10ⁿ) giving roughly `target` ticks across
+/// `span`, at least `min_step`. Returns the step and the exact label
+/// precision (decimals) it needs — position and precision are chosen
+/// together, so labels can never collapse to duplicates.
+fn nice_step(span: f64, target: usize, min_step: f64) -> (f64, usize) {
+    let raw = (span / target as f64).max(f64::MIN_POSITIVE);
+    // magnitude = 10^k, the largest power of ten <= raw; k is tracked as an
+    // integer so the decimals come out exact (no log10 float fuzz).
+    let mut k = 0i32;
+    let mut magnitude = 1.0f64;
+    if raw >= 1.0 {
+        while magnitude * 10.0 <= raw {
+            magnitude *= 10.0;
+            k += 1;
+        }
+    } else {
+        while magnitude > raw {
+            magnitude /= 10.0;
+            k -= 1;
+        }
+    }
+    let normalized = raw / magnitude; // in [1, 10)
+    let (nice, k) = if normalized < 1.5 {
+        (1.0, k)
+    } else if normalized < 3.0 {
+        (2.0, k)
+    } else if normalized < 7.0 {
+        (5.0, k)
+    } else {
+        (1.0, k + 1) // 10 × 10^k = 1 × 10^(k+1)
+    };
+    let step = (nice * 10f64.powi(k)).max(min_step);
+    // A 1/2/5 × 10^k step needs exactly max(0, -k) decimals; the min_step
+    // clamp only ever raises the step to 1.0 (0 decimals). Capped at 6.
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        ((-k).max(0) as usize).min(6)
+    };
+    (step, decimals)
+}
+
+/// Tick positions: multiples of `step` inside [ymin, ymax] (index-based, so
+/// no accumulation fuzz; small epsilon on the upper bound).
+fn tick_positions(ymin: f64, ymax: f64, step: f64) -> Vec<f64> {
+    let first = (ymin / step).ceil() * step;
+    let mut ticks = Vec::new();
+    for i in 0.. {
+        let v = first + i as f64 * step;
+        if v > ymax + step * 1e-6 {
+            break;
+        }
+        ticks.push(v);
+    }
+    if ticks.is_empty() {
+        // Nice steps are always smaller than the span, so this cannot
+        // happen; never draw zero ticks all the same.
+        ticks.push((ymin + ymax) / 2.0);
+    }
+    ticks
+}
+
+/// Y ticks for a chart: nice positions plus the label precision (decimals)
+/// they need — one algorithm for every metric. Whole-number metrics (temp,
+/// voltage — `u16` on the wire) clamp the step to ≥ 1 so their ticks stay
+/// integers and never render impossible decimals.
+fn y_ticks(ymin: f64, ymax: f64, integer: bool) -> (Vec<f64>, usize) {
+    let (step, decimals) = nice_step(ymax - ymin, Y_TICK_TARGET, if integer { 1.0 } else { 0.0 });
+    (tick_positions(ymin, ymax, step), decimals)
+}
+
+/// Format a tick label with `decimals` precision.
+fn tick_label(v: f64, decimals: usize) -> String {
+    format!("{v:.decimals$}")
+}
+
+fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
     let ctx = match chart.ctx() {
         Some(c) => c,
         None => return,
@@ -752,38 +1038,52 @@ fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
     let h = chart.css_h;
     let _ = ctx.set_transform(chart.dpr, 0.0, 0.0, chart.dpr, 0.0, 0.0);
     ctx.clear_rect(0.0, 0.0, w, h);
-    dom::add_class(&chart.tip, "hidden");
-    if data.len() < 2 {
+    // The scrub popup + crosshair are DOM siblings of the canvas, so a
+    // redraw leaves them alone: `sync`/`redraw_all` re-show pinned tips
+    // afterwards (`refresh_pinned_tips`) — a data refresh must update the
+    // popup the user is reading, not wipe it.
+
+    // The visible series with data, in legend order.
+    let series: Vec<(&SeriesDef, &[(i64, f64)])> = m
+        .series
+        .iter()
+        .filter(|ser| !chart.hidden_series.contains(&ser.source))
+        .filter_map(|ser| {
+            ds.get(&(m.key.to_string(), ser.source))
+                .map(|points| (ser, points.as_slice()))
+        })
+        .filter(|(_, points)| !points.is_empty())
+        .collect();
+    if series.is_empty() {
         return;
     }
-    let x0 = data[0].0;
-    let x1 = data[data.len() - 1].0;
+
+    // X range across all visible series (+ slack at both ends).
+    let x0 = series
+        .iter()
+        .filter_map(|(_, p)| p.first())
+        .map(|p| p.0)
+        .min()
+        .expect("non-empty series");
+    let x1 = series
+        .iter()
+        .filter_map(|(_, p)| p.last())
+        .map(|p| p.0)
+        .max()
+        .expect("non-empty series");
     let xmin = x0 - X_SLACK_MS;
     let xmax = x1 + X_SLACK_MS;
 
-    // Y range.
-    let mut ymin = f64::INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (_, y) in data {
-        ymin = ymin.min(*y);
-        ymax = ymax.max(*y);
+    // Y range across all visible series (one shared axis).
+    let mut data_min = f64::INFINITY;
+    let mut data_max = f64::NEG_INFINITY;
+    for (_, points) in &series {
+        for (_, y) in points.iter() {
+            data_min = data_min.min(*y);
+            data_max = data_max.max(*y);
+        }
     }
-    if m.begin_at_zero {
-        ymin = ymin.min(0.0);
-    }
-    if ymin == ymax {
-        ymin -= 1.0;
-        ymax += 1.0;
-    }
-    // Headroom (both ends, or top-only for beginAtZero).
-    let span = ymax - ymin;
-    if !m.begin_at_zero {
-        ymin -= span * Y_HEADROOM;
-    }
-    ymax += span * Y_HEADROOM;
-    if let Some(smax) = m.suggested_max {
-        ymax = ymax.max(smax);
-    }
+    let (ymin, ymax) = y_range(data_min, data_max);
 
     let plot_l = PAD_L;
     let plot_r = w - PAD_R;
@@ -792,8 +1092,8 @@ fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
     let x_of = |t: i64| x_of_t(plot_l, plot_r, xmin, xmax, t);
     let y_of = |v: f64| plot_t + (ymax - v) / (ymax - ymin) * (plot_b - plot_t);
 
-    // Remember the x and y scales so pointer scrubbing can snap to data
-    // points and place the tooltip at the point's own y.
+    // Remember the x and y scales so pointer scrubbing can snap the
+    // crosshair and span the plot area.
     chart.xmin = xmin;
     chart.xmax = xmax;
     chart.plot_l = plot_l;
@@ -805,10 +1105,11 @@ fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
 
     ctx.set_line_width(1.0);
 
-    // Grid + y ticks (4 divisions, like Chart.js defaults).
+    // Grid + y ticks: nice positions with matching label precision (see
+    // `y_ticks`) — one algorithm for every metric.
     ctx.set_font("11px system-ui, sans-serif");
-    for i in 0..=4 {
-        let v = ymin + (ymax - ymin) * i as f64 / 4.0;
+    let (ticks, decimals) = y_ticks(ymin, ymax, m.integer);
+    for v in ticks {
         let y = y_of(v);
         ctx.set_stroke_style_str("rgba(139,152,165,0.15)");
         ctx.begin_path();
@@ -818,12 +1119,12 @@ fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
         ctx.set_fill_style_str("#8b98a5");
         ctx.set_text_align("right");
         ctx.set_text_baseline("middle");
-        let _ = ctx.fill_text(&m.tick_label(v), plot_l - 5.0, y);
+        let _ = ctx.fill_text(&tick_label(v, decimals), plot_l - 5.0, y);
     }
 
     let day_start = (xmin / DAY_MS) * DAY_MS;
     for i in 0..TICKS {
-        let t = xmin as f64 + (xmax as f64 - xmin as f64) * i as f64 / (TICKS - 1) as f64;
+        let t = xmin as f64 + (xmax - xmin) as f64 * i as f64 / (TICKS - 1) as f64;
         let x = x_of_t(plot_l, plot_r, xmin, xmax, t as i64);
         ctx.set_stroke_style_str("rgba(139,152,165,0.15)");
         ctx.begin_path();
@@ -845,105 +1146,290 @@ fn draw(chart: &mut Chart, m: &MetricDef, data: &[(i64, f64)], window: i64) {
         }
     }
 
-    // The line. `data` holds only present values, so each run of consecutive
-    // timestamps is one span; a time jump marks a span break (spanGaps).
-    let mut first: Option<(f64, f64)> = None;
-    let mut last_pt: Option<(f64, f64)> = None;
+    // Fills first, then lines on top: a series' translucent fill must never
+    // wash over another series' line — with nearly-overlapping series (CP vs
+    // mains power sit ~0.7 kW apart) that wash made the line colors hard
+    // to read. Area fills only for single-series charts: stacked translucent
+    // fills of two overlapping series just muddy the chart.
+    if series.len() == 1 {
+        ctx.set_global_alpha(0.13);
+        for (ser, points) in &series {
+            let (Some(&(t0, v0)), Some(&(t1, _))) = (points.first(), points.last()) else {
+                continue;
+            };
+            let (sx, sy) = (x_of(t0), y_of(v0));
+            let ex = x_of(t1);
+            ctx.set_fill_style_str(ser.color);
+            ctx.begin_path();
+            ctx.move_to(sx, sy);
+            for (t, v) in &points[1..] {
+                ctx.line_to(x_of(*t), y_of(*v));
+            }
+            ctx.line_to(ex, plot_b);
+            ctx.line_to(sx, plot_b);
+            ctx.close_path();
+            ctx.fill();
+        }
+        ctx.set_global_alpha(1.0);
+    }
+
+    // One line per visible series. `points` holds only present values, so
+    // each run of consecutive timestamps is one span; a time jump larger
+    // than the adaptive gap threshold marks a span break (spanGaps).
     ctx.set_line_width(1.5);
     ctx.set_line_join("round");
-    ctx.set_stroke_style_str(m.color);
-    ctx.begin_path();
-    let mut prev_t: Option<i64> = None;
-    for (t, v) in data {
-        let (x, y) = (x_of(*t), y_of(*v));
-        match first {
-            None => {
-                ctx.move_to(x, y);
-                first = Some((x, y));
-            }
-            Some(_) => {
-                // A large time gap means the metric was missing in between.
-                if let Some(pt) = prev_t {
-                    if *t - pt > SPAN_GAP_MS {
-                        ctx.move_to(x, y);
-                    } else {
-                        ctx.line_to(x, y);
-                    }
-                } else {
-                    ctx.line_to(x, y);
-                }
-            }
-        }
-        prev_t = Some(*t);
-        last_pt = Some((x, y));
-    }
-    ctx.stroke();
-
-    // Subtle fill under the line, down to the plot bottom.
-    if let (Some((sx, _)), Some((ex, _))) = (first, last_pt) {
-        ctx.set_fill_style_str(m.color);
-        ctx.set_global_alpha(0.13);
+    for (ser, points) in &series {
+        let gap_ms = gap_threshold_ms(points);
+        ctx.set_stroke_style_str(ser.color);
         ctx.begin_path();
-        for (i, (t, v)) in data.iter().enumerate() {
+        let mut prev_t: Option<i64> = None;
+        for (i, (t, v)) in points.iter().enumerate() {
             let (x, y) = (x_of(*t), y_of(*v));
             if i == 0 {
+                ctx.move_to(x, y);
+            } else if prev_t.is_some_and(|pt| *t - pt > gap_ms) {
+                // A large time gap means the metric was missing in between.
                 ctx.move_to(x, y);
             } else {
                 ctx.line_to(x, y);
             }
+            prev_t = Some(*t);
         }
-        ctx.line_to(ex, plot_b);
-        ctx.line_to(sx, plot_b);
-        ctx.close_path();
-        ctx.fill();
-        ctx.set_global_alpha(1.0);
+        ctx.stroke();
+
+        // Samples isolated on both sides get a dot: with sparse data — e.g.
+        // the CP reporting only every ~hour while the EV is disconnected —
+        // spanGaps alone would render nothing at all.
+        ctx.set_fill_style_str(ser.color);
+        for i in isolated_indices(points, gap_ms) {
+            let (t, v) = points[i];
+            ctx.begin_path();
+            let _ = ctx.arc(x_of(t), y_of(v), 3.0, 0.0, std::f64::consts::TAU);
+            ctx.fill();
+        }
     }
 }
 
-impl MetricDef {
-    /// Y-axis tick label: whole numbers for `integer` metrics and for large
-    /// values, otherwise 1 decimal.
-    pub fn tick_label(&self, v: f64) -> String {
-        if self.integer || v.abs() >= 100.0 {
-            format!("{v:.0}")
-        } else {
-            format!("{v:.1}")
-        }
+/// Adaptive span-gap threshold (ms) for a series: the fixed floor
+/// `SPAN_GAP_MS`, raised to 3× the median inter-sample spacing. Uniformly
+/// sparse data — downsampled wide windows, or a CP reporting only every
+/// ~hour while the EV is disconnected — still draws a line, while true
+/// outages (gaps large relative to the cadence) break it.
+fn gap_threshold_ms(points: &[(i64, f64)]) -> i64 {
+    if points.len() < 2 {
+        return SPAN_GAP_MS;
     }
+    let mut spacings: Vec<i64> = points.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    spacings.sort_unstable();
+    let median = spacings[(spacings.len() - 1) / 2]; // lower median
+    SPAN_GAP_MS.max(3 * median)
+}
+
+/// Indices of samples with no neighbour within `gap_ms` on either side.
+fn isolated_indices(points: &[(i64, f64)], gap_ms: i64) -> Vec<usize> {
+    (0..points.len())
+        .filter(|&i| {
+            let prev_close = i > 0 && points[i].0 - points[i - 1].0 <= gap_ms;
+            let next_close = i + 1 < points.len() && points[i + 1].0 - points[i].0 <= gap_ms;
+            !prev_close && !next_close
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::{Metrics, Ts};
+    use charge_system_common_model::{DpmSelection, MeterValueSelection, Ts};
     use web_sys::Element;
 
-    fn sample(t: i64) -> MeterValueSelection {
-        MeterValueSelection {
+    fn sample(t: i64) -> Metrics {
+        Metrics::MeterValues(MeterValueSelection {
             ts: Ts(t),
             energy: Some(t as u64),
             power: Some(5_000),
             voltage: Some(230),
             temperature: Some(25),
-        }
+        })
     }
 
     fn metric(key: &str) -> &'static MetricDef {
         METRICS.iter().find(|m| m.key == key).unwrap()
     }
 
-    #[test]
-    fn tick_labels_integer_metrics_have_no_decimals() {
-        assert_eq!(metric("voltage").tick_label(230.4), "230");
-        assert_eq!(metric("temp").tick_label(25.0), "25");
-        assert_eq!(metric("temp").tick_label(0.0), "0");
+    /// Build points from inter-sample spacings (seconds→ms), starting at t=0.
+    fn pts(spacings_s: &[i64]) -> Vec<(i64, f64)> {
+        let mut t = 0i64;
+        let mut out = vec![(0, 1.0)];
+        for &s in spacings_s {
+            t += s * 1000;
+            out.push((t, 1.0));
+        }
+        out
     }
 
     #[test]
-    fn tick_labels_fractional_metrics_keep_the_old_rule() {
-        assert_eq!(metric("power").tick_label(3.5), "3.5");
-        assert_eq!(metric("power").tick_label(120.0), "120");
-        assert_eq!(metric("energy").tick_label(12.34), "12.3");
+    fn gap_threshold_keeps_floor_for_single_sample() {
+        assert_eq!(gap_threshold_ms(&pts(&[])), SPAN_GAP_MS);
+    }
+
+    #[test]
+    fn gap_threshold_scales_with_cadence() {
+        // Dense 150 s cadence: 3× median lifts the floor to 450 s.
+        assert_eq!(gap_threshold_ms(&pts(&[150; 10])), 450_000);
+        // Uniform ~hourly reporting (EV disconnected): the line connects.
+        assert_eq!(gap_threshold_ms(&pts(&[4126; 10])), 3 * 4_126_000);
+    }
+
+    #[test]
+    fn gap_threshold_covers_downsampled_wide_windows() {
+        // 2 min raw cadence downsampled ×2 on a wide window → 4 min rendered
+        // spacing: the old fixed 3 min threshold broke every segment.
+        let p = pts(&[240; 20]);
+        let t = gap_threshold_ms(&p);
+        assert!(
+            t >= 240_000,
+            "threshold {t} must cover the rendered spacing"
+        );
+        assert!(isolated_indices(&p, t).is_empty());
+    }
+
+    #[test]
+    fn gap_threshold_stays_below_true_outages() {
+        // Dense cadence with one 2 h outage: the threshold must stay well
+        // below the outage so the line still breaks there.
+        let mut p = pts(&[150; 10]);
+        let last = p.last().unwrap().0;
+        p.push((last + 7_200_000, 1.0));
+        let t = gap_threshold_ms(&p);
+        assert!(
+            t < 7_200_000,
+            "threshold {t} should stay below the 2 h outage"
+        );
+    }
+
+    #[test]
+    fn isolated_indices_mark_only_fully_isolated_samples() {
+        // Single sample: isolated (renders as a dot, not nothing).
+        assert_eq!(isolated_indices(&pts(&[]), SPAN_GAP_MS), vec![0]);
+        // Dense run: nothing isolated.
+        assert!(isolated_indices(&pts(&[150; 5]), 450_000).is_empty());
+        // Uniform sparse cadence under the adaptive threshold: connected.
+        let sparse = pts(&[4126; 5]);
+        let t = gap_threshold_ms(&sparse);
+        assert!(isolated_indices(&sparse, t).is_empty());
+        // Silence on both sides of one sample: only that sample is isolated.
+        let p = pts(&[150, 150, 7200, 7200, 150, 150]);
+        assert_eq!(isolated_indices(&p, 450_000), vec![3]);
+        // Around a single outage each sample keeps a close neighbour on one
+        // side: the line just breaks, no dots.
+        let q = pts(&[150, 150, 7200, 150, 150]);
+        assert!(isolated_indices(&q, 450_000).is_empty());
+    }
+
+    #[test]
+    fn nice_step_picks_1_2_5_steps_with_exact_precision() {
+        let check = |span: f64, min_step: f64, want_step: f64, want_decimals: usize| {
+            let (step, decimals) = nice_step(span, Y_TICK_TARGET, min_step);
+            assert!(
+                (step - want_step).abs() < 1e-12,
+                "step {step} != {want_step}"
+            );
+            assert_eq!(decimals, want_decimals);
+        };
+        // Charging power range: 0.2 kW step, 1 decimal.
+        check(0.84, 0.0, 0.2, 1);
+        // Overnight range (other loads only): 0.02 kW step, 2 decimals.
+        check(0.12, 0.0, 0.02, 2);
+        // Whole-number metrics clamp the step to >= 1 (0 decimals).
+        check(1.16, 1.0, 1.0, 0);
+        check(4.64, 1.0, 1.0, 0);
+        // Wide range: coarse step, no decimals.
+        check(52.0, 0.0, 10.0, 0);
+    }
+
+    #[test]
+    fn tick_positions_are_step_multiples_inside_the_range() {
+        let ticks = tick_positions(6.9424, 7.7776, 0.2);
+        let want = [7.0, 7.2, 7.4, 7.6];
+        assert_eq!(ticks.len(), want.len());
+        for (v, w) in ticks.iter().zip(want) {
+            assert!((v - w).abs() < 1e-9, "tick {v} != {w}");
+        }
+        // Overnight range: 0.02 steps.
+        let ticks = tick_positions(0.3036, 0.4164, 0.02);
+        assert_eq!(ticks.len(), 5);
+        assert!((ticks[0] - 0.32).abs() < 1e-9);
+        assert!((ticks[4] - 0.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn y_ticks_unifies_integer_and_fractional_metrics() {
+        // Whole-number metrics: integer positions, whole labels.
+        let (ticks, decimals) = y_ticks(24.92, 26.08, true);
+        assert_eq!(decimals, 0);
+        assert_eq!(ticks, vec![25.0, 26.0]);
+        // Fractional metrics: nice positions, precision from the step.
+        let (ticks, decimals) = y_ticks(6.9424, 7.7776, false);
+        assert_eq!(decimals, 1);
+        let labels: Vec<String> = ticks.iter().map(|v| tick_label(*v, decimals)).collect();
+        assert_eq!(labels, vec!["7.0", "7.2", "7.4", "7.6"]);
+        // Narrow range: labels stay distinct (position + precision chosen
+        // together).
+        let (ticks, decimals) = y_ticks(0.3036, 0.4164, false);
+        assert_eq!(decimals, 2);
+        let labels: Vec<String> = ticks.iter().map(|v| tick_label(*v, decimals)).collect();
+        let unique: std::collections::HashSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "duplicate labels: {labels:?}");
+    }
+
+    #[test]
+    fn tick_label_formats_with_the_given_precision() {
+        assert_eq!(tick_label(7.0, 1), "7.0");
+        assert_eq!(tick_label(0.32, 2), "0.32");
+        assert_eq!(tick_label(25.0, 0), "25");
+        assert_eq!(tick_label(1234.0, 0), "1234");
+    }
+
+    #[test]
+    fn y_range_follows_the_data_with_two_sided_headroom() {
+        // Charging (CP 7.0 / mains 7.72 kW): the variations around the
+        // ~7.4 kW charging power stay visible instead of being flattened
+        // against a zero baseline.
+        let (ymin, ymax) = y_range(7.0, 7.72);
+        let span = 0.72;
+        assert!((ymin - (7.0 - span * Y_HEADROOM)).abs() < 1e-9);
+        assert!((ymax - (7.72 + span * Y_HEADROOM)).abs() < 1e-9);
+        // Overnight on other loads only: the scale zooms to the actual range
+        // instead of squashing against the old 8 kW floor.
+        let (ymin, ymax) = y_range(0.30, 0.42);
+        let span = 0.12;
+        assert!((ymin - (0.30 - span * Y_HEADROOM)).abs() < 1e-9);
+        assert!((ymax - (0.42 + span * Y_HEADROOM)).abs() < 1e-9);
+        // Constant data: degenerate range expanded around the value.
+        let (ymin, ymax) = y_range(5.0, 5.0);
+        assert!((ymin - (4.0 - 2.0 * Y_HEADROOM)).abs() < 1e-9);
+        assert!((ymax - (6.0 + 2.0 * Y_HEADROOM)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn y_range_constant_nonnegative_never_goes_negative() {
+        for value in [0.0, 0.32, 5.0, 230.0] {
+            let (ymin, ymax) = y_range(value, value);
+            assert!(ymin >= 0.0, "value {value}: ymin {ymin}");
+            assert!(ymax > value, "value {value}: ymax {ymax}");
+        }
+        // Non-degenerate low-power ranges retain their adaptive lower headroom.
+        let (ymin, _) = y_range(0.30, 0.42);
+        assert!(ymin > 0.0 && ymin < 0.30);
+    }
+
+    #[test]
+    fn y_range_voltage_regression() {
+        // Unchanged behavior for the already-adaptive metrics.
+        let (ymin, ymax) = y_range(230.0, 234.0);
+        let span = 4.0;
+        assert!((ymin - (230.0 - span * Y_HEADROOM)).abs() < 1e-9);
+        assert!((ymax - (234.0 + span * Y_HEADROOM)).abs() < 1e-9);
     }
 
     #[test]
@@ -954,16 +1440,90 @@ mod tests {
         assert_eq!(metric("energy").fmt_value(12.25), "12.250");
     }
 
+    #[test]
+    fn extract_series_downsamples_sources_independently() {
+        let samples: Vec<Metrics> = (0..1_400)
+            .flat_map(|i| {
+                let ts = Ts(i);
+                [
+                    Metrics::MeterValues(MeterValueSelection {
+                        ts,
+                        power: Some(7_000),
+                        ..Default::default()
+                    }),
+                    Metrics::DpmData(DpmSelection {
+                        ts,
+                        power: Some(7_720),
+                        ..Default::default()
+                    }),
+                ]
+            })
+            .collect();
+        let ds = extract_series_from(&samples, &[metric("power")]);
+        for (source, expected) in [
+            (MetricSource::MeterValues, 7.0),
+            (MetricSource::DpmData, 7.72),
+        ] {
+            let points = &ds[&("power".to_string(), source)];
+            assert_eq!(points.len(), MAX_POINTS);
+            assert!(
+                points
+                    .iter()
+                    .all(|(_, value)| (value - expected).abs() < 1e-9)
+            );
+        }
+    }
+
+    #[test]
+    fn downsample_borrows_when_no_bucketing_is_needed() {
+        let data = [(0, 1.0), (1, 2.0)];
+        match downsample_pairs(&data, MAX_POINTS, Aggregate::Average) {
+            Cow::Borrowed(b) => assert_eq!(b, &data[..]),
+            Cow::Owned(_) => panic!("expected a borrow"),
+        }
+    }
+
+    #[test]
+    fn downsample_averages_each_bucket() {
+        let data: Vec<(i64, f64)> = (0..10).map(|i| (i, i as f64)).collect();
+        // bucket = ceil(10/3) = 4 → chunks [0..4), [4..8), [8..10).
+        let out = downsample_pairs(&data, 3, Aggregate::Average).into_owned();
+        assert_eq!(out, vec![(3, 1.5), (7, 5.5), (9, 8.5)]);
+    }
+
+    #[test]
+    fn downsample_last_keeps_the_bucket_last_value() {
+        let data: Vec<(i64, f64)> = (0..10).map(|i| (i, i as f64)).collect();
+        let out = downsample_pairs(&data, 3, Aggregate::Last).into_owned();
+        assert_eq!(out, vec![(3, 3.0), (7, 7.0), (9, 9.0)]);
+    }
+
     /// Regression: the scrub popup is a `div`, not a canvas. Creating it as an
     /// `HtmlCanvasElement` made `dyn_into` fail and panicked the whole app on
     /// the first Metrics-tab render (wedge: `CHARTS` left borrowed).
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn chart_creation_builds_tip_div() {
-        let c = Chart::new("test", "Test");
+        static SERIES: &[SeriesDef] = &[SeriesDef {
+            source: MetricSource::MeterValues,
+            label: "CP",
+            color: "#4cc38a",
+        }];
+        let def = MetricDef {
+            key: "test",
+            label: "Test",
+            unit: "kW",
+            integer: false,
+            aggregate: Aggregate::Average,
+            series: SERIES,
+        };
+        let c = Chart::new(&def);
         let tip = c.tip.unchecked_ref::<Element>();
         assert_eq!(tip.tag_name(), "DIV");
         assert!(tip.class_list().contains("chart-tip"));
         assert!(tip.class_list().contains("hidden"));
+        let xhair = c.xhair.unchecked_ref::<Element>();
+        assert_eq!(xhair.tag_name(), "DIV");
+        assert!(xhair.class_list().contains("chart-xhair"));
         // Keep the test self-contained: leave #charts and CHARTS as found.
         if let Some(wrap) = c.canvas.parent_element().and_then(|p| p.parent_element()) {
             wrap.remove();
@@ -980,14 +1540,16 @@ mod tests {
             s.energy = false;
             s.voltage = false;
             s.temp = true;
-            s.metrics = (0..20).map(|t| Metrics::MeterValues(sample(t))).collect();
+            // All keys count as user-toggled so auto_enable leaves the flags
+            // exactly as set here.
+            s.user_toggled = state::METRIC_KEYS.to_vec();
+            s.metrics = (0..20).map(sample).collect();
         });
         sync();
         with_charts_ref(|charts| {
-            assert_eq!(
-                charts.keys().map(String::as_str).collect::<Vec<_>>(),
-                vec!["power", "temp"]
-            );
+            let mut keys = charts.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["power", "temp"]);
             for c in charts.values() {
                 assert_eq!(
                     c.canvas.parent_element().map(|p| p.tag_name()),
@@ -1001,6 +1563,7 @@ mod tests {
             s.metrics.clear();
             s.power = true;
             s.temp = true;
+            s.user_toggled.clear();
         });
     }
 }
