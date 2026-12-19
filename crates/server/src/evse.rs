@@ -6,7 +6,7 @@ use tracing::{error, info, trace, warn};
 use std::collections::VecDeque;
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargingPlan, MeterValueSelection,
+    AppliedChargingPlan, Bms, ChargingPlan, DpmSelection, MeterValueSelection,
     notification::{self, Notification},
 };
 

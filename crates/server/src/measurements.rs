@@ -1,17 +1,10 @@
-use chrono::{DateTime, Local, Utc};
-use std::{cmp, fmt};
-
 // `MeterValueSelection` (and its OCPP conversion helper `voltage_eq`) live in
 // the shared `charge-system-common-model` crate — the EVSE's focused subset
-// of the OCPP `MeterValue`, also consumed by the web app and the external
-// OLED status app.
-use charge_system_common_model::MeterValueSelection;
-use charge_system_common_model::meter_value::ocpp_impls::voltage_eq;
-
-/// DPM energy rounding step from which to report a difference when computing Eq
-const DPM_ENERGY_DIFF_STEP: u64 = 1_000;
-/// DPM power rounding step from which to report a difference when computing Eq
-const DPM_POWER_DIFF_STEP: u32 = 500;
+// of the OCPP `MeterValue`, also consumed by the web app and the unix socket
+// notification consumers.
+use charge_system_common_model::meter_value::server::voltage_eq;
+use charge_system_common_model::{DpmSelection, MeterValueSelection};
+use chrono::{DateTime, Utc};
 
 /// Meter Value Temperature observer
 /// Avoids logging when temperature fluctuates between two values
@@ -84,68 +77,6 @@ impl MeterValueObserver {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct DpmSelection {
-    pub timestamp: Option<DateTime<Utc>>,
-    pub energy: Option<u64>,
-    pub power: Option<u32>,
-    pub voltage: Option<u16>,
-}
-
-impl From<Dpm> for DpmSelection {
-    fn from(dpm: Dpm) -> Self {
-        let mut this = DpmSelection {
-            timestamp: dpm.data.timestamp.parse().ok(),
-            ..Default::default()
-        };
-
-        for sv in dpm.data.sampled_value.iter() {
-            match sv.measurand.as_str() {
-                "Energy.Active.Import.Register" => this.energy = sv.value.parse::<u64>().ok(),
-                "Power.Active.Import" => this.power = sv.value.parse::<u32>().ok(),
-                "Voltage" => this.voltage = sv.value.parse::<u16>().ok(),
-                _ => (),
-            }
-        }
-
-        this
-    }
-}
-
-fn dpm_energy_eq(lhs: u64, rhs: u64) -> bool {
-    ((lhs + DPM_ENERGY_DIFF_STEP / 2) / DPM_ENERGY_DIFF_STEP)
-        == ((rhs + DPM_ENERGY_DIFF_STEP / 2) / DPM_ENERGY_DIFF_STEP)
-}
-
-fn dpm_power_eq(lhs: u32, rhs: u32) -> bool {
-    ((lhs + DPM_POWER_DIFF_STEP / 2) / DPM_POWER_DIFF_STEP)
-        == ((rhs + DPM_POWER_DIFF_STEP / 2) / DPM_POWER_DIFF_STEP)
-}
-
-impl cmp::PartialEq for DpmSelection {
-    #[allow(clippy::eq_op)]
-    fn eq(&self, other: &Self) -> bool {
-        Option::zip(self.energy, other.energy).is_none_or(|(s, o)| dpm_energy_eq(s, o))
-            && Option::zip(self.power, other.power).is_none_or(|(s, o)| dpm_power_eq(s, o))
-            && Option::zip(self.voltage, other.voltage).is_none_or(|(s, o)| s == o)
-    }
-}
-
-impl fmt::Display for DpmSelection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_fmt(format_args!(
-            "ts: {}, energy: {:.3} kWh, power: {:.3} kW, L1: {} V",
-            self.timestamp.map_or_else(
-                || "—".to_string(),
-                |ts| ts.with_timezone(&Local).to_string()
-            ),
-            self.energy.map_or(f64::NAN, |v| v as f64 / 1_000.0),
-            self.power.map_or(f32::NAN, |v| v as f32 / 1_000.0),
-            self.voltage.unwrap_or_default(),
-        ))
-    }
-}
-
 #[derive(Debug, serde::Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SampledValue {
@@ -164,6 +95,35 @@ pub struct SampledValue {
 pub struct Dpm {
     #[serde(rename = "DPM")]
     pub data: DpmData,
+}
+
+impl TryFrom<Dpm> for DpmSelection {
+    type Error = chrono::ParseError;
+
+    fn try_from(dpm: Dpm) -> Result<Self, Self::Error> {
+        // A DPM sample belongs to the mains counter's clock. Never substitute
+        // the server clock for a malformed device timestamp: that would put
+        // the sample at a false position in the sorted metric history.
+        let ts = dpm.data.timestamp.parse::<DateTime<Utc>>()?;
+        let mut this = DpmSelection {
+            ts: ts.into(),
+            ..Default::default()
+        };
+
+        for sv in dpm.data.sampled_value.iter() {
+            match sv.measurand.as_str() {
+                "Power.Active.Import" => this.power = sv.value.parse::<u32>().ok(),
+                // Keep the single-phase installation's L1 reading (or an
+                // unphased reading); never let L2/L3 overwrite it.
+                "Voltage" if sv.phase.as_deref().is_none_or(|phase| phase == "L1") => {
+                    this.voltage = sv.value.parse::<u16>().ok();
+                }
+                _ => (),
+            }
+        }
+
+        Ok(this)
+    }
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, Eq, PartialEq)]
@@ -302,173 +262,49 @@ mod tests {
     }
 
     #[test]
-    fn measure_eq() {
-        assert!(dpm_energy_eq(10, 490));
-        assert!(dpm_energy_eq(510, 990));
-        assert!(dpm_energy_eq(510, 1_040));
-        assert!(!dpm_energy_eq(490, 510));
-        assert!(!dpm_energy_eq(510, 1_510));
-
-        assert!(dpm_power_eq(10, 240));
-        assert!(dpm_power_eq(250, 490));
-        assert!(dpm_power_eq(500, 740));
-        assert!(!dpm_power_eq(240, 490));
-        assert!(!dpm_power_eq(500, 760));
-
-        assert!(voltage_eq(229, 230));
-        assert!(voltage_eq(231, 230));
-        assert!(!voltage_eq(228, 230));
-        assert!(!voltage_eq(229, 232));
-        assert!(!voltage_eq(230, 232));
+    fn dpm_selection_conversion_validates_device_timestamp() {
+        let dpm = |timestamp: &str| Dpm {
+            data: DpmData {
+                sampled_value: vec![],
+                timestamp: timestamp.to_string(),
+                transaction_id: None,
+            },
+        };
+        let valid = DpmSelection::try_from(dpm("2026-07-31T13:31:58Z")).unwrap();
+        assert_eq!(
+            valid.ts,
+            Ts::from_utc("2026-07-31T13:31:58Z".parse().unwrap())
+        );
+        assert!(DpmSelection::try_from(dpm("not-a-timestamp")).is_err());
     }
 
     #[test]
-    fn meter_values_eq() {
-        let now = Utc::now();
-
-        // exact match
-        assert_eq!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
+    fn dpm_selection_conversion_keeps_l1_voltage() {
+        let sampled =
+            |measurand: &str, phase: Option<&str>, unit: &str, value: &str| SampledValue {
+                context: "Sample.Clock".to_string(),
+                format: "Raw".to_string(),
+                location: "Inlet".to_string(),
+                measurand: measurand.to_string(),
+                unit: unit.to_string(),
+                value: value.to_string(),
+                phase: phase.map(str::to_string),
+            };
+        let dpm = Dpm {
+            data: DpmData {
+                sampled_value: vec![
+                    sampled("Voltage", Some("L1"), "V", "234"),
+                    sampled("Voltage", Some("L2"), "V", "0"),
+                    sampled("Voltage", Some("L3"), "V", "0"),
+                    sampled("Power.Active.Import", None, "W", "7525"),
+                ],
+                timestamp: "2026-08-02T14:51:15Z".to_string(),
+                transaction_id: None,
             },
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-        );
-
-        // exact match but one is missing power
-        assert_eq!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: None,
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-        );
-
-        // timestamps are excluded from comparison
-        assert_eq!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(Utc::now()),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-        );
-
-        // temperature are excluded from comparison
-        assert_eq!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(Utc::now()),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(27),
-            },
-        );
-
-        // transction_id are excluded from comparison
-        assert_eq!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(Utc::now()),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(27),
-            },
-        );
-
-        // different energy
-        assert_ne!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_100),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-        );
-
-        // different power
-        assert_ne!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(110),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-        );
-
-        // different voltage step
-        assert_ne!(
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(230),
-                temperature: Some(26),
-            },
-            MeterValueSelection {
-                ts: Ts::from_utc(now),
-                energy: Some(1_000),
-                power: Some(100),
-                voltage: Some(232),
-                temperature: Some(26),
-            },
-        );
+        };
+        let selection = DpmSelection::try_from(dpm).unwrap();
+        assert_eq!(selection.voltage, Some(234));
+        assert_eq!(selection.power, Some(7_525));
     }
 
     #[test]
@@ -477,7 +313,7 @@ mod tests {
 
         // initial
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_000),
             power: Some(100),
             voltage: Some(230),
@@ -488,7 +324,7 @@ mod tests {
 
         // different energy
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_100),
             power: Some(100),
             voltage: Some(230),
@@ -499,7 +335,7 @@ mod tests {
 
         // different power
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_100),
             power: Some(110),
             voltage: Some(230),
@@ -510,7 +346,7 @@ mod tests {
 
         // same as previous (no log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_100),
             power: Some(110),
             voltage: None,
@@ -521,7 +357,7 @@ mod tests {
 
         // voltage, but no active power (no log, but consolidation on next MV)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_100),
             power: None,
             voltage: Some(230),
@@ -532,7 +368,7 @@ mod tests {
 
         // no voltage, but active power (consolidated voltage from MV and log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(10),
             voltage: None,
@@ -544,7 +380,7 @@ mod tests {
 
         // different voltage step, no active power (no log, but consolidation on next MV)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: None,
             voltage: Some(232),
@@ -555,7 +391,7 @@ mod tests {
 
         // no voltage, but active power (consolidated voltage from MV and log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(10),
             voltage: None,
@@ -567,7 +403,7 @@ mod tests {
 
         // same as previous, different temperature (log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(110),
             voltage: Some(232),
@@ -578,7 +414,7 @@ mod tests {
 
         // same as previous, fluctuating temperature (no log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(110),
             voltage: None,
@@ -589,7 +425,7 @@ mod tests {
 
         // same as previous, fluctuating temperature again (no log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(110),
             voltage: None,
@@ -600,7 +436,7 @@ mod tests {
 
         // same as previous, raising temperature (log)
         let mut mv = MeterValueSelection {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             energy: Some(1_110),
             power: Some(110),
             voltage: None,
@@ -608,72 +444,6 @@ mod tests {
         };
         mvo.consolidate(&mut mv);
         assert!(mvo.pertinent_to_user(&mv));
-    }
-
-    #[test]
-    fn dpm_selection_eq() {
-        // Eq
-        assert_eq!(
-            DpmSelection {
-                timestamp: Some(Utc::now()),
-                energy: Some(1_500),
-                power: Some(240),
-                voltage: Some(230),
-            },
-            DpmSelection {
-                timestamp: Some(Utc::now()),
-                energy: Some(1_550),
-                power: Some(50),
-                voltage: Some(230),
-            },
-        );
-
-        assert_eq!(
-            DpmSelection {
-                timestamp: Some(Utc::now()),
-                energy: Some(1_500),
-                power: Some(510),
-                voltage: Some(230),
-            },
-            DpmSelection {
-                timestamp: None,
-                energy: Some(1_990),
-                power: Some(740),
-                voltage: None,
-            },
-        );
-
-        // !Eq energy
-        assert_ne!(
-            DpmSelection {
-                timestamp: Some(Utc::now()),
-                energy: Some(1_500),
-                power: Some(730),
-                voltage: Some(230),
-            },
-            DpmSelection {
-                timestamp: None,
-                energy: Some(2_500),
-                power: Some(730),
-                voltage: Some(230),
-            },
-        );
-
-        // !Eq power
-        assert_ne!(
-            DpmSelection {
-                timestamp: Some(Utc::now()),
-                energy: Some(1_500),
-                power: Some(740),
-                voltage: Some(230),
-            },
-            DpmSelection {
-                timestamp: None,
-                energy: Some(1_500),
-                power: Some(760),
-                voltage: Some(230),
-            },
-        );
     }
 
     #[test]
