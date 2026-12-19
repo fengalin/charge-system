@@ -139,6 +139,9 @@ pub(crate) fn init_metrics_controls() {
                 }
             }
             state::save_prefs();
+            // The pinned crosshair maps to a different instant under
+            // the new window: dismiss it rather than re-snap it.
+            plot::hide_all_tips();
             // Only the sample window changed: fetch it alone.
             refresh(RefreshScope::MetricsOnly);
         });
