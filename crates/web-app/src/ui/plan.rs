@@ -195,7 +195,7 @@ fn plan_render_preview(p: Option<PlanPreview>) {
                 s = state::fmt_time(x.start.0, true),
                 e = state::fmt_time(end_ms, true),
                 lim = x.power_limit as f64 / 1000.0,
-                bat = (x.power_limit as f64 - bms::STATIC_LOSS as f64) / 1000.0,
+                bat = (x.power_limit as f64 - bms::AVG_STATIC_LOSS as f64) / 1000.0,
             )
         })
         .collect();

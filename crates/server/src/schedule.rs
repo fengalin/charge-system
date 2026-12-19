@@ -471,7 +471,7 @@ impl CharginPlanExt for ChargingPlan {
 #[cfg(test)]
 mod tests {
     use charge_system_common_model::bms::{
-        DEFAULT_CAPACITY, MAX_AVAILABLE_POWER, MAX_POWER, STATIC_LOSS,
+        AVG_STATIC_LOSS, DEFAULT_CAPACITY, MAX_AVAILABLE_POWER, MAX_POWER,
     };
     use chrono::NaiveTime;
 
@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: period1_duration + period2_duration,
-                energy: ((period1_limit as u64 - STATIC_LOSS as u64)
+                energy: ((period1_limit as u64 - AVG_STATIC_LOSS as u64)
                     * (period1_duration.num_seconds() as u64)
                     / 60
                     / 60
@@ -909,7 +909,7 @@ mod tests {
         assert_eq!(
             Some(RemainingDurationEnergy {
                 duration: during_period1_dur + period2_duration,
-                energy: ((period1_limit as u64 - STATIC_LOSS as u64)
+                energy: ((period1_limit as u64 - AVG_STATIC_LOSS as u64)
                     * (during_period1_dur.num_seconds() as u64)
                     / 60
                     / 60

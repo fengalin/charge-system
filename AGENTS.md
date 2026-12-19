@@ -51,12 +51,12 @@ notification channel.
     `POST /__control/disconnect`, `POST /__control/scenario/<name>`,
     `POST /__control/manual`, `POST /__control/chaos/<probability>`,
     `POST /__control/other_load/<watts>` (other-loads baseline added to
-    every mains sample; default 320 W, deliberately unlike `STATIC_LOSS`),
+    every mains sample; default 320 W, deliberately unlike `AVG_STATIC_LOSS`),
     `GET /__control/state`.
   - Metrics: every meter value is paired with a `DpmData` sample (same
     timestamp/cadence), built from the *true* CP state, not the gapped
     report. The MV report carries the EV import (~7 kW charging); the CP
-    draws that plus its static loss (`bms::STATIC_LOSS`), and mains
+    draws that plus its static loss (`bms::AVG_STATIC_LOSS`), and mains
     power = CP draw + other loads, mains voltage = the supply voltage —
     so mains >= CP always (the mains counter feeds the CP; feeder drop on
     the ~12 m line). `idle` emits mains-only samples.

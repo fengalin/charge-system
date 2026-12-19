@@ -19,7 +19,7 @@
 //! - `POST /__control/manual` — toggle manual mode (pause/resume synthetic driver)
 //! - `POST /__control/chaos/<probability>` — set chaos mode (0.0–1.0, random 503s)
 //! - `POST /__control/other_load/<watts>` — set the other-loads baseline (W,
-//!   default 320 — deliberately unlike `STATIC_LOSS` (400) so the two
+//!   default 320 — deliberately unlike `AVG_STATIC_LOSS` (400) so the two
 //!   components of the mains−CP gap stay distinguishable in the data)
 //! - `GET  /__control/state` — current mock state (for debugging)
 //!
@@ -29,7 +29,7 @@
 //! cadence), built from the *true* CP state rather than the (possibly
 //! gapped) meter report. The MV report carries the energy imported into
 //! the EV (~7 kW when charging); the CP draws that plus its static loss
-//! (`bms::STATIC_LOSS`), and the mains counter sees the CP's draw + the
+//! (`bms::AVG_STATIC_LOSS`), and the mains counter sees the CP's draw + the
 //! other loads — never less than the CP's. Mains voltage is the supply
 //! voltage at the counter, never less than the CP's after the feeder drop
 //! (the CP sits ~12 m from the mains counter). The `idle` scenario emits
@@ -640,11 +640,16 @@ async fn control_get_state(State(st): State<AppState>) -> Response {
 const MAINS_V: u16 = 234;
 
 /// What the CP draws for a given EV import: the import plus the CP's own
-/// static loss (electronics, contactor — `bms::STATIC_LOSS`, the same
+/// static loss (electronics, contactor — `bms::AVG_STATIC_LOSS`, the same
 /// constant the plan math uses). Zero when not charging. The MV report
 /// carries the EV import, not this draw.
 fn cp_draw_w(ev_import_w: u32) -> u32 {
-    ev_import_w + if ev_import_w > 0 { bms::STATIC_LOSS } else { 0 }
+    ev_import_w
+        + if ev_import_w > 0 {
+            bms::AVG_STATIC_LOSS
+        } else {
+            0
+        }
 }
 
 /// The CP's voltage: the mains voltage minus the feeder drop, which grows
@@ -768,10 +773,10 @@ async fn apply_plan_to_world(
             if !(0.0..=1.0).contains(target_soc) {
                 return Err(bad_request("target_soc must be in (0, 1]"));
             }
-            if *power_limit <= bms::STATIC_LOSS {
+            if *power_limit <= bms::AVG_STATIC_LOSS {
                 return Err(bad_request(format!(
                     "power limit must exceed the {} W static loss",
-                    bms::STATIC_LOSS
+                    bms::AVG_STATIC_LOSS
                 )));
             }
 
@@ -1249,7 +1254,7 @@ mod tests {
     #[test]
     fn mains_samples_cover_cp_draw_and_feeder_drop() {
         assert_eq!(cp_draw_w(0), 0);
-        assert_eq!(cp_draw_w(7_000), 7_000 + bms::STATIC_LOSS);
+        assert_eq!(cp_draw_w(7_000), 7_000 + bms::AVG_STATIC_LOSS);
         for ev_import in [0, 7_000] {
             let cp_draw = cp_draw_w(ev_import);
             let sample = mains_sample(Ts(0), cp_draw, 320);
