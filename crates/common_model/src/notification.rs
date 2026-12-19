@@ -123,6 +123,10 @@ impl Ts {
         ))
         .expect("clamped value is representable")
     }
+
+    pub fn now() -> Self {
+        Self(Utc::now().timestamp_millis())
+    }
 }
 
 impl From<DateTime<Utc>> for Ts {

@@ -17,6 +17,9 @@
 pub mod bms;
 pub use bms::{Bms, SoC};
 
+pub mod dpm_data;
+pub use dpm_data::DpmSelection;
+
 pub mod meter_value;
 pub use meter_value::MeterValueSelection;
 
