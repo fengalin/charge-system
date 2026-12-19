@@ -18,11 +18,43 @@ jobs:
     - uses: actions/checkout@v4
     - name: Build server
       run: cargo build --verbose
-    - name: Build web-app tests
+    - name: Build web-app
       run: cargo build --verbose -p charge-system-web-app
-    - name: Run server tests
-      run: cargo test --verbose -p charge-system-server
-    - name: Run common-model tests
-      run: cargo test --verbose -p charge-system-common-model
-    - name: Run web-app tests
-      run: cargo test --verbose -p charge-system-web-app
+    - name: Build web-mock
+      run: cargo build --verbose -p charge-system-web-mock
+
+  clippy:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Clippy pass
+      run: cargo clippy --workspace --all-targets
+    - name: Clippy pass common-model all features
+      run: cargo clippy -p charge-system-common-model --all-targets --all-features
+
+  test:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Run tests
+      run: cargo test --verbose --workspace
+    - name: Run common-model tests all features
+      run: cargo test --verbose -p charge-system-common-model --all-features
+
+  wasm-test:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install WASM target
+      run: rustup target add wasm32-unknown-unknown
+    - name: Install wasm-pack
+      run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+    - name: Run web-app browser tests
+      working-directory: crates/web-app
+      run: wasm-pack test --headless --firefox

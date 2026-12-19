@@ -1242,6 +1242,37 @@ mod tests {
     use charge_system_common_model::{DpmSelection, MeterValueSelection, Ts};
     use web_sys::Element;
 
+    struct BrowserFixture;
+
+    impl BrowserFixture {
+        fn new() -> Self {
+            Self::reset();
+            let host = dom::create("div");
+            host.set_id("charts");
+            dom::document()
+                .body()
+                .expect("body")
+                .append_child(&host)
+                .expect("append #charts");
+            Self
+        }
+
+        fn reset() {
+            with_charts(|charts| charts.clear());
+            LAST_DS.with(|ds| *ds.borrow_mut() = None);
+            if let Some(host) = dom::el_option("charts") {
+                host.remove();
+            }
+            state::with_state(|s| *s = state::ClientState::default());
+        }
+    }
+
+    impl Drop for BrowserFixture {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
     fn sample(t: i64) -> Metrics {
         Metrics::MeterValues(MeterValueSelection {
             ts: Ts(t),
@@ -1503,6 +1534,7 @@ mod tests {
     /// the first Metrics-tab render (wedge: `CHARTS` left borrowed).
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn chart_creation_builds_tip_div() {
+        let _fixture = BrowserFixture::new();
         static SERIES: &[SeriesDef] = &[SeriesDef {
             source: MetricSource::MeterValues,
             label: "CP",
@@ -1524,17 +1556,11 @@ mod tests {
         let xhair = c.xhair.unchecked_ref::<Element>();
         assert_eq!(xhair.tag_name(), "DIV");
         assert!(xhair.class_list().contains("chart-xhair"));
-        // Keep the test self-contained: leave #charts and CHARTS as found.
-        if let Some(wrap) = c.canvas.parent_element().and_then(|p| p.parent_element()) {
-            wrap.remove();
-        }
-        with_charts(|charts| {
-            charts.remove("test");
-        });
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn chart_sync_renders_enabled_metrics() {
+        let _fixture = BrowserFixture::new();
         state::with_state(|s| {
             s.power = true;
             s.energy = false;
@@ -1556,14 +1582,6 @@ mod tests {
                     Some("DIV".to_string())
                 );
             }
-        });
-        // Keep the test self-contained: leave #charts and CHARTS as found.
-        drop_disabled();
-        state::with_state(|s| {
-            s.metrics.clear();
-            s.power = true;
-            s.temp = true;
-            s.user_toggled.clear();
         });
     }
 }
