@@ -6,7 +6,7 @@
 //! only on boot, SSE (re)open, `resync` (server-side lag), a metrics
 //! timeframe change (metrics step only) and after user actions.
 
-use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, MeterValueSelection, Ts};
+use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, Metrics, Ts};
 use charge_system_web_model::EventLogEntry;
 
 use wasm_bindgen::prelude::*;
@@ -135,16 +135,9 @@ pub(crate) fn on_bms_update((ts, bms): (Ts, Bms)) {
     render();
 }
 
-pub(crate) fn on_metrics(mv: MeterValueSelection) {
-    state::with_state(|s| {
-        // keep the metrics buffer to the largest possible window size
-        let from = mv.ts.0 - s.window;
-        let cut = s.metrics.partition_point(|m| m.ts.0 < from);
-        if cut > 0 {
-            s.metrics.drain(..cut);
-        }
-        s.metrics.push(mv);
-    });
+pub(crate) fn on_metrics(m: Metrics) {
+    // Sorted insert + window trim (the two sources carry their own clocks).
+    state::push_metric(m);
 
     render_tiles();
     // Redraw every enabled graph on arrival (even when this update carries

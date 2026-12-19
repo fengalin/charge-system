@@ -4,7 +4,7 @@
 //! JSON strings — the mirror of the server's `Notification::to_sse_data`.
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Notification, Ts,
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, Metrics, Notification, Ts,
 };
 use charge_system_web_model::{EventLogEntry, ServerState};
 use wasm_bindgen::JsCast;
@@ -106,8 +106,11 @@ pub async fn get_state() -> Result<ServerState, String> {
     decode(&get_text("/api/state").await?)
 }
 
-/// `from`/`to` are ISO-8601 strings (URL query params, not JSON bodies).
-pub async fn get_metrics(from_iso: &str, to_iso: &str) -> Result<Vec<MeterValueSelection>, String> {
+/// Fetches the requested metric window
+///
+/// `from` and `to` are ISO-8601 URL query parameters. Samples are ordered by
+/// `(ts, source)`, with both sources mixed.
+pub async fn get_metrics(from_iso: &str, to_iso: &str) -> Result<Vec<Metrics>, String> {
     let url = format!(
         "/api/metrics?from={}&to={}",
         urlenc(from_iso),
@@ -180,7 +183,7 @@ fn urlenc(s: &str) -> String {
 
 pub struct StreamHandlers {
     pub on_bms_update: Box<dyn Fn((Ts, Bms))>,
-    pub on_metrics: Box<dyn Fn(MeterValueSelection)>,
+    pub on_metrics: Box<dyn Fn(Metrics)>,
     pub on_status: Box<dyn Fn((Ts, ChargeStatus))>,
     pub on_charging_plan: Box<dyn Fn(AppliedChargingPlan)>,
     pub on_open: Box<dyn Fn()>,

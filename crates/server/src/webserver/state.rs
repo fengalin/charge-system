@@ -67,27 +67,25 @@ impl AppState {
         match notif {
             Notification::BmsUpdate { ts, bms } => {
                 let mut world = self.world.lock().await;
-                world.last_ts = ts.to_utc();
-                world.bms = bms.clone();
+                world.observe_ts(ts);
+                world.bms = bms;
             }
-            Notification::Metrics(meter_values) => {
+            Notification::Metrics(metrics) => {
                 let mut world = self.world.lock().await;
-                world.last_ts = meter_values.ts.to_utc();
                 // A sample with a defined energy is the source of the world
                 // BMS's `current_energy` (session energy derives from it).
-                if let Some(energy) = meter_values.energy {
+                if let Some(energy) = metrics.energy() {
                     world.bms.update_energy(energy);
                 }
-                world.push_meter_values(meter_values.clone());
+                world.push_metrics(metrics);
             }
             Notification::Status { ts, status } => {
                 let mut world = self.world.lock().await;
-                world.last_ts = ts.to_utc();
-
+                world.observe_ts(ts);
                 world.push_event(EventLogEntry { ts, status });
             }
             Notification::Connection { ts, .. } => {
-                self.world.lock().await.last_ts = ts.to_utc();
+                self.world.lock().await.observe_ts(ts);
             }
             Notification::ChargingPlan(applied) => {
                 let mut world = self.world.lock().await;

@@ -2,7 +2,6 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::ControlFlow;
 
 use anyhow::{Context, bail};
-use chrono::Utc;
 use futures::prelude::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
@@ -15,7 +14,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use charge_system_common_model::Bms;
-use charge_system_common_model::{Notification, notification::ChargeSystemConnectionState};
+use charge_system_common_model::{Notification, Ts, notification::ChargeSystemConnectionState};
 
 use crate::{CommandToChargingPoint, Evse, OcppInterface, args};
 
@@ -266,7 +265,7 @@ impl Dispatcher {
     fn notif_error(&self) {
         trace!("notifiying error");
         if let Err(err) = self.notif_tx.send(Notification::Connection {
-            ts: Utc::now().into(),
+            ts: Ts::now(),
             state: ChargeSystemConnectionState::Error,
         }) {
             error!("error sending notification: {err}");

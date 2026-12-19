@@ -1,7 +1,9 @@
 use js_sys::Date;
 use wasm_bindgen::JsValue;
 
-use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan};
+use charge_system_common_model::{
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MetricSource,
+};
 use charge_system_web_model::EventLogEntry;
 
 use crate::ui::{plan, status_color, status_name};
@@ -225,9 +227,19 @@ fn render_soc() {
 pub(crate) fn render_tiles() {
     let tiles: Option<Vec<(&str, String)>> = state::with_state(|s| {
         let srv = s.server.as_ref()?;
-        let last = s.metrics.last();
-        let power_txt = match (srv.status, last.and_then(|m| m.power)) {
-            (ChargeStatus::Charging, Some(p)) => format!("{:.3} kW", p as f64 / 1000.0),
+        // The tiles are CP-centric: read the newest *MeterValues* sample,
+        // never the mains (DPM) one — both sources interleave in the
+        // buffer, so "the last sample" is not necessarily a CP one.
+        let last_cp = s
+            .metrics
+            .iter()
+            .rev()
+            .find(|m| m.source() == MetricSource::MeterValues);
+        let cp_value = |key: &str| {
+            last_cp.and_then(|m| state::metric_value_of(key, MetricSource::MeterValues, m))
+        };
+        let power_txt = match (srv.status, cp_value("power")) {
+            (ChargeStatus::Charging, Some(p)) => format!("{p:.3} kW"),
             _ => "—".to_string(),
         };
         Some(vec![
@@ -241,14 +253,14 @@ pub(crate) fn render_tiles() {
             ),
             (
                 "Voltage",
-                last.and_then(|m| m.voltage)
-                    .map(|v| format!("{v} V"))
+                cp_value("voltage")
+                    .map(|v| format!("{v:.0} V"))
                     .unwrap_or_else(|| "—".to_string()),
             ),
             (
                 "CP temperature",
-                last.and_then(|m| m.temperature)
-                    .map(|t| format!("{t} °C"))
+                cp_value("temp")
+                    .map(|t| format!("{t:.0} °C"))
                     .unwrap_or_else(|| "—".to_string()),
             ),
         ])

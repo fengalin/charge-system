@@ -18,7 +18,22 @@
 //! - `POST /__control/scenario/<name>` — switch synthetic driver scenario
 //! - `POST /__control/manual` — toggle manual mode (pause/resume synthetic driver)
 //! - `POST /__control/chaos/<probability>` — set chaos mode (0.0–1.0, random 503s)
+//! - `POST /__control/other_load/<watts>` — set the other-loads baseline (W,
+//!   default 320 — deliberately unlike `STATIC_LOSS` (400) so the two
+//!   components of the mains−CP gap stay distinguishable in the data)
 //! - `GET  /__control/state` — current mock state (for debugging)
+//!
+//! ## Metrics
+//!
+//! Every meter value is paired with a `DpmData` sample (same timestamp and
+//! cadence), built from the *true* CP state rather than the (possibly
+//! gapped) meter report. The MV report carries the energy imported into
+//! the EV (~7 kW when charging); the CP draws that plus its static loss
+//! (`bms::STATIC_LOSS`), and the mains counter sees the CP's draw + the
+//! other loads — never less than the CP's. Mains voltage is the supply
+//! voltage at the counter, never less than the CP's after the feeder drop
+//! (the CP sits ~12 m from the mains counter). The `idle` scenario emits
+//! mains-only samples (other loads, no CP series).
 //!
 //! ## Scenarios
 //!
@@ -31,10 +46,14 @@
 //!
 //! CLI: `cargo run -- [port] [--scenario <name>]`
 //!
+//! Listens on `0.0.0.0:<port>` (default 9180) so a phone on the LAN can
+//! reach the UI — dev-only tool, the /__control endpoints are open to the
+//! network too.
+//!
 //! `POST /api/cp/reboot` resets session state (BMS, plan, status).
 //! `POST /api/cp/set_meter_value_interval` changes the synthetic sample cadence.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -59,10 +78,10 @@ use tracing::{debug, info, warn};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, MeterValueSelection, Notification, SoC,
-    Ts, bms,
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, DpmSelection, MeterValueSelection,
+    MetricSource, Metrics, Notification, SoC, Ts, bms,
 };
-use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METER_VALUES, ServerState};
+use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METRICS, ServerState};
 
 // Relative to the CWD when run via `cd crates/web_mock && cargo run`.
 const STATIC_DIR: &str = "../../static";
@@ -124,14 +143,20 @@ struct World {
     last_ts: DateTime<Utc>,
     charging_plan: AppliedChargingPlan,
     initial_soc: Option<f32>,
-    energy: u64,
-    metrics: VecDeque<MeterValueSelection>,
+    /// Cumulative CP meter register (Wh), carried across sessions and
+    /// reboots — a real register never decreases. Session BMS copies are
+    /// built from it so the energy chart never shows an impossible cliff.
+    register: u64,
+    /// Metric samples, sorted by `(ts, source)` like the real server's world.
+    metrics: BTreeMap<(Ts, MetricSource), Metrics>,
     events: VecDeque<EventLogEntry>,
     scenario: Scenario,
     /// When set, the synthetic driver is paused (manual control mode).
     manual: bool,
     /// Sample cadence for the synthetic driver (seconds between meter values).
     sample_interval_secs: u64,
+    /// Other-loads baseline (W) added to every mains sample's power.
+    other_load_w: u32,
     /// Chaos mode: probability (0.0–1.0) of returning a 503 on API calls.
     chaos_probability: f32,
 }
@@ -153,15 +178,30 @@ impl World {
         }
     }
 
-    fn push_sample(&mut self, mv: MeterValueSelection) {
-        let ts = mv.ts.to_utc();
-        let energy = mv.energy;
-        self.metrics.push_back(mv);
-        self.metrics.retain_back(MAX_METER_VALUES);
-        self.last_ts = ts;
-        if let Some(e) = energy {
-            self.energy = e;
+    fn observe_ts(&mut self, ts: Ts) {
+        let ts = ts.to_utc();
+        if ts > self.last_ts {
+            self.last_ts = ts;
         }
+    }
+
+    fn metrics_range(&self, from: Ts, to: Ts) -> Vec<Metrics> {
+        if from > to {
+            return Vec::new();
+        }
+        self.metrics
+            .range((from, MetricSource::MeterValues)..=(to, MetricSource::DpmData))
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
+    fn push_metric(&mut self, m: Metrics) {
+        let ts = m.ts();
+        self.metrics.insert((ts, m.source()), m);
+        while self.metrics.len() > MAX_METRICS {
+            self.metrics.pop_first();
+        }
+        self.observe_ts(ts);
     }
 
     fn push_event(&mut self, e: EventLogEntry) {
@@ -171,9 +211,9 @@ impl World {
 
     /// Set the charge status: push an event log entry + broadcast.
     fn set_status(&mut self, status: ChargeStatus, tx: &broadcast::Sender<Notification>) {
-        let ts = Ts::from_utc(Utc::now());
+        let ts = Ts::now();
         self.push_event(EventLogEntry { ts, status });
-        self.last_ts = ts.to_utc();
+        self.observe_ts(ts);
         let _ = tx.send(Notification::Status { ts, status });
         debug!(?status, "status set");
     }
@@ -237,7 +277,7 @@ fn ok_json() -> Json<serde_json::Value> {
 }
 
 #[derive(Deserialize)]
-struct MeterValuesQuery {
+struct MetricsQuery {
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
 }
@@ -287,6 +327,10 @@ fn router(st: AppState) -> Router {
         .route("/__control/state", get(control_get_state))
         .route("/__control/manual", post(control_set_manual))
         .route("/__control/chaos/{probability}", post(control_set_chaos))
+        .route(
+            "/__control/other_load/{watts}",
+            post(control_set_other_load),
+        )
         // Static files
         .fallback_service(ServeDir::new(STATIC_DIR).override_response_header(
             http::header::CACHE_CONTROL,
@@ -306,7 +350,7 @@ async fn get_state(State(st): State<AppState>) -> Response {
     json(&st.world.lock().await.server_state())
 }
 
-async fn get_metrics(State(st): State<AppState>, Query(q): Query<MeterValuesQuery>) -> Response {
+async fn get_metrics(State(st): State<AppState>, Query(q): Query<MetricsQuery>) -> Response {
     if let Some(err) = chaos_check(&st).await {
         return err;
     }
@@ -316,20 +360,7 @@ async fn get_metrics(State(st): State<AppState>, Query(q): Query<MeterValuesQuer
     // Clamp the window to 24 h so a client can't request the full ring at once.
     let from = from.max(to - Duration::hours(24));
     let (from, to) = (Ts::from_utc(from), Ts::from_utc(to));
-    // The ring is append-only in arrival order (ts non-decreasing), so
-    // binary-search the window bounds instead of scanning every entry.
-    let start = w
-        .metrics
-        .binary_search_by(|mv| mv.ts.cmp(&from))
-        .unwrap_or_else(|i| i);
-    let metrics: Vec<MeterValueSelection> = w
-        .metrics
-        .iter()
-        .skip(start)
-        .take_while(|mv| mv.ts <= to)
-        .cloned()
-        .collect();
-    json(&metrics)
+    json(&w.metrics_range(from, to))
 }
 
 async fn get_events(State(st): State<AppState>, Query(_q): Query<EventsQuery>) -> Response {
@@ -402,10 +433,10 @@ async fn cp_reboot(State(st): State<AppState>) -> Json<serde_json::Value> {
         periods: vec![],
     };
     w.initial_soc = None;
-    w.energy = 0;
+    // The cumulative register survives a reboot, like a real CP's.
     w.set_status(ChargeStatus::Unknown, &st.front_end_tx);
     let _ = st.front_end_tx.send(Notification::BmsUpdate {
-        ts: Ts::from_utc(Utc::now()),
+        ts: Ts::now(),
         bms: w.bms.clone(),
     });
     let _ = st
@@ -425,12 +456,14 @@ async fn set_init_soc(
     info!(soc = req.soc, "set_init_soc");
     let mut w = st.world.lock().await;
     w.initial_soc = Some(req.soc);
-    let energy = w
-        .energy
-        .saturating_sub(w.bms.initial_energy().unwrap_or_default());
-    w.bms.update_energy(energy);
+    // Mirror the real EVSE (`Evse::set_initial_soc`): correct the initial SoC
+    // only — the current SoC re-derives from the energies and the cumulative
+    // meter register is untouched. (The old code re-wrote `current_energy`
+    // from register-minus-initial, which read as a decreasing register and
+    // logged "inconsistent energy update".)
+    w.bms.update_initial_soc(req.soc);
     let bms = w.bms.clone();
-    let ts = Ts::from_utc(Utc::now());
+    let ts = Ts::now();
     drop(w);
     let _ = st.front_end_tx.send(Notification::BmsUpdate { ts, bms });
     Ok(ok_json())
@@ -511,8 +544,8 @@ async fn control_set_soc(
         .sync_current_soc(SoC::new_absolute(soc).round_per_1000())
         .map_err(|e| bad_request(format!("sync_current_soc: {e}")))?;
     let bms = w.bms.clone();
-    let ts = Ts::from_utc(Utc::now());
-    w.last_ts = ts.to_utc();
+    let ts = Ts::now();
+    w.observe_ts(ts);
     drop(w);
     let _ = st.front_end_tx.send(Notification::BmsUpdate { ts, bms });
     Ok(ok_json())
@@ -523,7 +556,7 @@ async fn control_disconnect(State(st): State<AppState>) -> Json<serde_json::Valu
     info!("control: disconnect");
     use charge_system_common_model::notification::ChargeSystemConnectionState;
     let _ = st.front_end_tx.send(Notification::Connection {
-        ts: Ts::from_utc(Utc::now()),
+        ts: Ts::now(),
         state: ChargeSystemConnectionState::ServerDisconnected,
     });
     ok_json()
@@ -565,6 +598,21 @@ async fn control_set_chaos(
     Ok(ok_json())
 }
 
+/// `POST /__control/other_load/{watts}` — set the other-loads baseline
+/// (W) added to every mains sample's power. Does not pause the driver.
+async fn control_set_other_load(
+    State(st): State<AppState>,
+    Path(watts): Path<u32>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if watts > 50_000 {
+        return Err(bad_request("other loads must be in [0, 50000] W"));
+    }
+    info!(watts, "control: set other loads");
+    let mut w = st.world.lock().await;
+    w.other_load_w = watts;
+    Ok(ok_json())
+}
+
 /// `GET /__control/state` — current mock state for debugging.
 async fn control_get_state(State(st): State<AppState>) -> Response {
     let w = st.world.lock().await;
@@ -578,6 +626,7 @@ async fn control_get_state(State(st): State<AppState>) -> Response {
         "metrics_count": w.metrics.len(),
         "events_count": w.events.len(),
         "sample_interval_secs": w.sample_interval_secs,
+        "other_load_w": w.other_load_w,
         "chaos_probability": w.chaos_probability,
     }))
 }
@@ -585,6 +634,39 @@ async fn control_get_state(State(st): State<AppState>) -> Response {
 // ---------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------
+
+/// Supply voltage at the mains counter. The CP sits ~12 m away on a
+/// feeder line, so its voltage is always this minus the drop under load.
+const MAINS_V: u16 = 234;
+
+/// What the CP draws for a given EV import: the import plus the CP's own
+/// static loss (electronics, contactor — `bms::STATIC_LOSS`, the same
+/// constant the plan math uses). Zero when not charging. The MV report
+/// carries the EV import, not this draw.
+fn cp_draw_w(ev_import_w: u32) -> u32 {
+    ev_import_w + if ev_import_w > 0 { bms::STATIC_LOSS } else { 0 }
+}
+
+/// The CP's voltage: the mains voltage minus the feeder drop, which grows
+/// with the CP's draw (simplified: a few volts under load, ~1 V otherwise).
+/// Always <= the mains counter's reading.
+fn cp_voltage_v(cp_draw_w: u32) -> u16 {
+    MAINS_V - if cp_draw_w > 0 { 4 } else { 1 }
+}
+
+/// The mains (DPM) sample for a given CP draw (EV import + static loss).
+/// The mains counter measures everything drawn from the supply — the CP's
+/// draw plus the other loads — so its power is never less than the CP's,
+/// and its voltage is the supply voltage, never less than the CP's after
+/// the feeder drop. Built from the true state, not the (possibly gapped)
+/// meter report, so the two series can never contradict each other.
+fn mains_sample(ts: Ts, cp_draw_w: u32, other_load_w: u32) -> DpmSelection {
+    DpmSelection {
+        ts,
+        power: Some(cp_draw_w + other_load_w),
+        voltage: Some(MAINS_V),
+    }
+}
 
 /// Compute the SoC increment for one sample, with a realistic charging taper.
 ///
@@ -738,44 +820,64 @@ async fn apply_plan_to_world(
 // Synthetic session driver
 // ---------------------------------------------------------------------
 
-/// Seed ~24 h of synthetic history so the metrics tab has data on first load.
+/// Seed synthetic history so the metrics tab has data on first load.
+/// The 10 s cadence and two sources exceed the ring's 24 h capacity; retention
+/// keeps the newest samples (about 5.7 h), while live cadence is separate.
 fn seed_history(w: &mut World) {
     let now = Utc::now();
     let mut soc = 0.10_f32;
-    let mut energy = 5_000u64;
     let start = now - Duration::hours(24);
     let mut t = start;
     let mut i = 0u64;
+    // Register at the session start (SoC 10%). Each tick's register is derived
+    // from the same SoC ramp with the same formula `sync_current_soc` uses, so
+    // the seeded history and the BMS can never disagree.
+    let initial_energy = 5_000u64;
+    let mut last_energy = initial_energy;
     while t < now {
         let charging = t > now - Duration::hours(3);
-        let power = if charging { 7000u32 } else { 0 };
+        // True CP state: the EV import (what the MV report carries) and the
+        // CP's draw (import + static loss). The meter report below may gap,
+        // while the mains sample is built from the true state
+        // (mains >= CP always).
+        let ev_import = if charging { 7_000u32 } else { 0 };
+        let cp_draw = cp_draw_w(ev_import);
         if charging {
-            energy += 20;
             soc = (soc + 0.0001).min(0.90);
         }
+        last_energy =
+            initial_energy + ((soc - 0.10).clamp(0.0, 1.0) * bms::DEFAULT_CAPACITY as f32) as u64;
+        let ts = Ts::from_utc(t);
         let mv = MeterValueSelection {
-            ts: Ts::from_utc(t),
-            energy: (i % 7 != 3).then_some(energy),
-            power: (i % 5 != 1).then_some(power).filter(|&p| p > 0),
-            voltage: (!i.is_multiple_of(3)).then_some(230),
+            ts,
+            energy: (i % 7 != 3).then_some(last_energy),
+            // Idle periods report 0 W (the CP meters zero while not
+            // charging), not a missing value — so the CP line sits at 0
+            // before the session and the scrub tooltip reads 0 there.
+            power: (i % 5 != 1).then_some(ev_import),
+            voltage: (!i.is_multiple_of(3)).then_some(cp_voltage_v(cp_draw)),
             temperature: (i % 9 != 4).then_some(25),
         };
-        w.push_sample(mv);
+        let dpm = mains_sample(ts, cp_draw, w.other_load_w);
+        w.push_metric(Metrics::MeterValues(mv));
+        w.push_metric(Metrics::DpmData(dpm));
         t += Duration::seconds(10);
         i += 1;
     }
+    // BMS end state: register initialized at the session start, initial SoC
+    // set, then synced to the final SoC — `current_energy` lands exactly on
+    // the last seeded register value (same formula as the loop above).
+    w.bms.update_energy(initial_energy);
     w.bms.update_initial_soc(0.10);
-    // Set initial_energy so sync_current_soc can compute current_energy.
-    // update_energy initializes both initial and current energy on first call.
-    w.bms.update_energy(energy);
-    let _ = w
-        .bms
-        .sync_current_soc(SoC::new_absolute(soc).round_per_100());
+    let _ = w.bms.sync_current_soc(SoC::new_absolute(soc));
+    debug_assert_eq!(w.bms.current_energy(), Some(last_energy));
+    // The cumulative register carries into the live sessions.
+    w.register = last_energy;
     w.push_event(EventLogEntry {
         ts: Ts::from_utc(now - Duration::hours(24)),
         status: ChargeStatus::Available,
     });
-    debug!("seeded 24h of history");
+    debug!("seeded synthetic history");
 }
 
 /// The synthetic driver: runs the selected scenario loop.
@@ -812,7 +914,7 @@ async fn drive(st: AppState) {
 async fn drive_loop(st: &AppState) {
     let tx = &st.front_end_tx;
     let world = &st.world;
-    let ts = Ts::from_utc(Utc::now());
+    let ts = Ts::now();
 
     // Available — apply Blocking plan between sessions.
     {
@@ -836,10 +938,17 @@ async fn drive_loop(st: &AppState) {
         if w.manual {
             return;
         }
+        // Carry the cumulative meter register across sessions: a real CP
+        // register never decreases (the old mock restarted it at 5000 each
+        // session, drawing an impossible cliff in the energy chart). After
+        // a reboot the BMS is empty, so the stored register survives it.
+        if let Some(cur) = w.bms.current_energy() {
+            w.register = cur;
+        }
         w.bms = Bms::builder(bms::DEFAULT_CAPACITY)
-            .initial_energy(5_000)
+            .initial_energy(w.register)
             .initial_soc(0.10)
-            .current_energy(5_000)
+            .current_energy(w.register)
             .build();
         w.bms.target_soc = Some(0.90);
         let plan = ChargingPlan::Asap {
@@ -864,7 +973,6 @@ async fn drive_loop(st: &AppState) {
     // Charging — SoC ramp from ~10% toward ~90% with realistic high-SoC taper.
     {
         let mut soc = 0.10_f32;
-        let mut energy = 5_000u64;
         let mut i = 0u64;
         loop {
             let interval_secs = {
@@ -874,32 +982,46 @@ async fn drive_loop(st: &AppState) {
                 }
                 w.sample_interval_secs
             };
-            let mv = MeterValueSelection {
-                ts: Ts::from_utc(Utc::now()),
-                energy: Some(energy),
-                power: (i % 4 != 2).then_some(7000),
-                voltage: Some(230),
-                temperature: (i % 7 != 3).then_some(26),
-            };
-            {
+            let ts = Ts::now();
+            let (mv, dpm) = {
                 let mut w = world.lock().await;
-                w.bms.update_energy(energy);
+                // Single source of truth: the SoC ramp. The meter register is
+                // read back from the BMS right after the SoC sync, so the two
+                // can never disagree (`Bms::update_energy` refuses decreasing
+                // registers — two independent counters used to fight here and
+                // logged "inconsistent energy update" on every sample).
                 let _ = w
                     .bms
                     .sync_current_soc(SoC::new_absolute(soc).round_per_1000());
+                let energy = w.bms.current_energy().unwrap_or(0);
+                // True CP state: the EV import (what the report carries) and
+                // the CP's draw (import + static loss). The report may gap,
+                // the mains sample is built from the true state.
+                let ev_import = 7_000u32;
+                let cp_draw = cp_draw_w(ev_import);
+                let mv = MeterValueSelection {
+                    ts,
+                    energy: Some(energy),
+                    power: (i % 4 != 2).then_some(ev_import),
+                    voltage: Some(cp_voltage_v(cp_draw)),
+                    temperature: (i % 7 != 3).then_some(26),
+                };
+                let dpm = mains_sample(ts, cp_draw, w.other_load_w);
                 let _ = tx.send(Notification::BmsUpdate {
-                    ts: mv.ts,
+                    ts,
                     bms: w.bms.clone(),
                 });
-                w.push_sample(mv.clone());
-            }
-            let _ = tx.send(Notification::Metrics(mv));
+                w.push_metric(Metrics::MeterValues(mv.clone()));
+                w.push_metric(Metrics::DpmData(dpm.clone()));
+                (mv, dpm)
+            };
+            let _ = tx.send(Notification::Metrics(Metrics::MeterValues(mv)));
+            let _ = tx.send(Notification::Metrics(Metrics::DpmData(dpm)));
             // First transition to Charging status.
             if i == 0 {
                 let mut w = world.lock().await;
                 w.set_status(ChargeStatus::Charging, tx);
             }
-            energy += 12;
             soc = (soc + soc_increment(soc)).min(0.90);
             i += 1;
             if soc >= 0.90 {
@@ -935,6 +1057,14 @@ async fn drive_idle(st: &AppState) {
     w.bms.target_soc = None;
     w.set_status(ChargeStatus::Available, &st.front_end_tx);
     let _ = st.front_end_tx.send(Notification::ChargingPlan(applied));
+    // The mains meter keeps reporting while the CP is idle: emit a
+    // mains-only sample (other loads, no CP series) each pass, so the
+    // mains-only chart case is exercisable.
+    let dpm = mains_sample(Ts::now(), 0, w.other_load_w);
+    w.push_metric(Metrics::DpmData(dpm.clone()));
+    let _ = st
+        .front_end_tx
+        .send(Notification::Metrics(Metrics::DpmData(dpm)));
     drop(w);
     sleep(StdDuration::from_secs(5)).await;
 }
@@ -962,13 +1092,13 @@ async fn drive_deadline(st: &AppState) {
         }
         // Set up a BMS with known SoC.
         w.bms = Bms::builder(bms::DEFAULT_CAPACITY)
-            .initial_energy(5_000)
+            .initial_energy(w.register)
             .initial_soc(0.30)
-            .current_energy(5_000)
+            .current_energy(w.register)
             .build();
         w.set_status(ChargeStatus::Available, tx);
         let _ = tx.send(Notification::BmsUpdate {
-            ts: Ts::from_utc(Utc::now()),
+            ts: Ts::now(),
             bms: w.bms.clone(),
         });
 
@@ -987,7 +1117,7 @@ async fn drive_deadline(st: &AppState) {
             w.bms.target_soc = Some(0.80);
             let _ = tx.send(Notification::ChargingPlan(w.charging_plan.clone()));
             let _ = tx.send(Notification::BmsUpdate {
-                ts: Ts::from_utc(Utc::now()),
+                ts: Ts::now(),
                 bms: w.bms.clone(),
             });
         }
@@ -1008,14 +1138,14 @@ async fn drive_disconnected(st: &AppState) {
     }
 
     let _ = tx.send(Notification::Connection {
-        ts: Ts::from_utc(Utc::now()),
+        ts: Ts::now(),
         state: ChargeSystemConnectionState::ServerDisconnected,
     });
     debug!("disconnected: sent ServerDisconnected");
     sleep(StdDuration::from_secs(5)).await;
 
     let _ = tx.send(Notification::Connection {
-        ts: Ts::from_utc(Utc::now()),
+        ts: Ts::now(),
         state: ChargeSystemConnectionState::Heartbeat,
     });
     debug!("disconnected: sent Heartbeat (reconnected)");
@@ -1066,7 +1196,9 @@ async fn main() {
             }
             other => {
                 eprintln!("unknown argument: {other}");
-                eprintln!("usage: cargo run -- [port] [--scenario loop|idle|error|deadline|disconnected]");
+                eprintln!(
+                    "usage: cargo run -- [port] [--scenario loop|idle|error|deadline|disconnected]"
+                );
                 std::process::exit(1);
             }
         }
@@ -1083,12 +1215,13 @@ async fn main() {
             periods: vec![],
         },
         initial_soc: None,
-        energy: 0,
-        metrics: VecDeque::new(),
+        register: 5_000,
+        metrics: BTreeMap::new(),
         events: VecDeque::new(),
         scenario,
         manual: false,
         sample_interval_secs: 1,
+        other_load_w: 320,
         chaos_probability: 0.0,
     };
     let st = AppState {
@@ -1100,8 +1233,29 @@ async fn main() {
     tokio::spawn(async move { drive(drive_st).await });
 
     let app = router(st);
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Listen on all interfaces: the point of the harness is iterating on the
+    // UI from a phone on the LAN, not just this machine. Dev-only tool —
+    // anyone on the network can reach the API and the /__control endpoints.
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     info!(%addr, static_dir = STATIC_DIR, "listening");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mains_samples_cover_cp_draw_and_feeder_drop() {
+        assert_eq!(cp_draw_w(0), 0);
+        assert_eq!(cp_draw_w(7_000), 7_000 + bms::STATIC_LOSS);
+        for ev_import in [0, 7_000] {
+            let cp_draw = cp_draw_w(ev_import);
+            let sample = mains_sample(Ts(0), cp_draw, 320);
+            assert_eq!(sample.power, Some(cp_draw + 320));
+            assert!(sample.power.unwrap() >= ev_import);
+            assert!(sample.voltage.unwrap() >= cp_voltage_v(cp_draw));
+        }
+    }
 }

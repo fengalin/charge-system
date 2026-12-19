@@ -4,14 +4,13 @@
 //! Designed for the EVSE: it selects a subset of the clumsy OCPP `MeterValue`
 //! (originally for logging, later extended to the web app's per-sample SSE
 //! stream and `GET /api/metrics`). It is shared between the server, the WASM
-//! web front end, and the external OLED status app (which consumes it over the
-//! unix socket). The OCPP `From<ocpp_rs MeterValue>` conversion is behind the
-//! `ocpp` feature and stays out of the WASM front end.
+//! web front end, and the unix socket notification consumers. The OCPP
+//! `From<ocpp_rs MeterValue>` conversion is behind the `server` feature and
+//! stays out of the WASM front end.
 
-use crate::notification::Ts;
-use serde::{Deserialize, Serialize};
+use crate::Ts;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MeterValueSelection {
     pub ts: Ts,
     // `None` fields are written as JSON `null`, not skipped, so every field is
@@ -99,14 +98,10 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------
-// server-specific impls (only compiled when the `server` feature is on,
-// never in the WASM front end or the OLED app).
-// ---------------------------------------------------------------------
 #[cfg(feature = "server")]
-pub mod ocpp_impls {
+pub mod server {
     use super::MeterValueSelection;
-    use crate::notification::Ts;
+    use crate::Ts;
     use ocpp_rs::v16::{data_types as v16_data_types, enums as v16_enums};
     use std::cmp;
 
@@ -150,6 +145,151 @@ pub mod ocpp_impls {
             self.energy == other.energy
                 && Option::zip(self.power, other.power).is_none_or(|(s, o)| s == o)
                 && Option::zip(self.voltage, other.voltage).is_none_or(|(s, o)| voltage_eq(s, o))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ensure_voltage_eq() {
+            assert!(voltage_eq(229, 230));
+            assert!(voltage_eq(231, 230));
+            assert!(!voltage_eq(228, 230));
+            assert!(!voltage_eq(229, 232));
+            assert!(!voltage_eq(230, 232));
+        }
+
+        #[test]
+        fn meter_values_eq() {
+            let now = Ts::now();
+
+            // exact match
+            assert_eq!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+            );
+
+            // exact match but one is missing power
+            assert_eq!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: None,
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+            );
+
+            // timestamps are excluded from comparison
+            assert_eq!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: Ts::now(),
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+            );
+
+            // temperature is excluded from comparison
+            assert_eq!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: Ts::now(),
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(27),
+                },
+            );
+
+            // different energy
+            assert_ne!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_100),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+            );
+
+            // different power
+            assert_ne!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(110),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+            );
+
+            // different voltage step
+            assert_ne!(
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(230),
+                    temperature: Some(26),
+                },
+                MeterValueSelection {
+                    ts: now,
+                    energy: Some(1_000),
+                    power: Some(100),
+                    voltage: Some(232),
+                    temperature: Some(26),
+                },
+            );
         }
     }
 }

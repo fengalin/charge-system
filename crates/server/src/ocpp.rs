@@ -1,6 +1,6 @@
 use anyhow::Context;
 use charge_system_common_model::{
-    ChargingPlan, MeterValueSelection,
+    ChargingPlan, DpmSelection, MeterValueSelection, Ts,
     notification::{ChargeStatus, ChargeSystemConnectionState, Notification},
 };
 use chrono::Utc;
@@ -19,7 +19,7 @@ use ocpp_rs::{
     },
 };
 use tokio::sync::{broadcast, mpsc};
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -94,7 +94,7 @@ impl OcppInterface {
     fn notif_error(&self) {
         trace!("notifiying error");
         if let Err(err) = self.notif_tx.send(Notification::Connection {
-            ts: chrono::Utc::now().into(),
+            ts: Ts::now(),
             state: ChargeSystemConnectionState::Error,
         }) {
             error!("error sending notification: {err}");
@@ -166,7 +166,12 @@ impl OcppInterface {
                     }
 
                     if let Some(dpm_data) = dpm_data_set.pop() {
-                        evse.have_dpm_data(DpmSelection::from(dpm_data));
+                        match DpmSelection::try_from(dpm_data) {
+                            Ok(selection) => evse.have_dpm_data(selection),
+                            Err(err) => {
+                                warn!(%err, ">> invalid DPM timestamp; skipping sample");
+                            }
+                        }
                     }
                 }
 
@@ -182,7 +187,7 @@ impl OcppInterface {
             Action::Heartbeat(heartbeat) => {
                 debug!(?heartbeat, ">> incoming");
                 if let Err(err) = self.notif_tx.send(Notification::Connection {
-                    ts: chrono::Utc::now().into(),
+                    ts: Ts::now(),
                     state: ChargeSystemConnectionState::Heartbeat,
                 }) {
                     error!(%err, "error sending notification");
@@ -265,7 +270,7 @@ impl OcppInterface {
             Ok(TypedCallResult::Reset(result)) => {
                 if result.payload.status == v16::enums::ResetStatus::Accepted {
                     if let Err(err) = self.notif_tx.send(Notification::Status {
-                        ts: chrono::Utc::now().into(),
+                        ts: Ts::now(),
                         status: ChargeStatus::Unknown,
                     }) {
                         error!(%err, "error sending notification");

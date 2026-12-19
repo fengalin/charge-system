@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use charge_system_common_model::{AppliedChargingPlan, Bms, ChargeStatus, Ts};
 
-/// Metric values kept in memory (a few days at the default ~150 s cadence).
-pub const MAX_METER_VALUES: usize = 2048;
+/// Metric samples kept in memory across both sources
+pub const MAX_METRICS: usize = 4096;
 /// Status-change entries kept in the event log.
 pub const MAX_EVENTS: usize = 32;
 

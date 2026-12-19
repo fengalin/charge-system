@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use charge_system_common_model::MeterValueSelection;
+use charge_system_common_model::{MetricSource, Metrics};
 use charge_system_web_model::{EventLogEntry, MAX_EVENTS, ServerState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -25,8 +25,8 @@ pub enum Link {
 
 pub struct ClientState {
     pub server: Option<ServerState>,
-    pub metrics: Vec<MeterValueSelection>, // visible metrics window (oldest → newest)
-    pub events: Vec<EventLogEntry>,        // newest first
+    pub metrics: Vec<Metrics>, // visible metrics window (oldest → newest)
+    pub events: Vec<EventLogEntry>, // newest first
     pub link: Link,
     /// Timestamp (ms) of the newest message received from the server — the
     /// header's freshness indicator ("last update").
@@ -271,23 +271,62 @@ pub fn is_enabled(key: &str) -> bool {
     with_state(|s| metric_flag(s, key).copied().unwrap_or(false))
 }
 
-/// Does metric `key` have at least one data point in the current sample
-/// window?
-pub fn has_data(key: &str) -> bool {
-    with_state(|s| s.metrics.iter().any(|m| metric_value_of(key, m).is_some()))
+/// Returns whether the current window has data for metric `key` from `source`
+pub fn has_data(key: &str, source: MetricSource) -> bool {
+    with_state(|s| {
+        s.metrics
+            .iter()
+            .any(|m| metric_value_of(key, source, m).is_some())
+    })
 }
 
-/// The display value of metric `key` in a sample (kW / kWh / V / °C), or
-/// `None` when the sample carries no such field. Single implementation —
-/// `plot::MetricDef::value_of` delegates here.
-pub fn metric_value_of(key: &str, m: &MeterValueSelection) -> Option<f64> {
-    match key {
-        "power" => m.power.map(|w| w as f64 / 1000.0),
-        "temp" => m.temperature.map(|t| t as f64),
-        "voltage" => m.voltage.map(|v| v as f64),
-        "energy" => m.energy.map(|w| w as f64 / 1000.0),
-        _ => None,
+/// Returns the display value of metric `key` from `source` in a sample
+///
+/// Units are kW / kWh / V / °C. Returns `None` when the sample is from the other
+/// source or carries no such field.
+pub fn metric_value_of(key: &str, source: MetricSource, m: &Metrics) -> Option<f64> {
+    if m.source() != source {
+        return None;
     }
+    match m {
+        Metrics::MeterValues(mv) => match key {
+            "power" => mv.power.map(|w| w as f64 / 1000.0),
+            "temp" => mv.temperature.map(|t| t as f64),
+            "voltage" => mv.voltage.map(|v| v as f64),
+            "energy" => mv.energy.map(|w| w as f64 / 1000.0),
+            _ => None,
+        },
+        Metrics::DpmData(dpm) => match key {
+            "power" => dpm.power.map(|w| w as f64 / 1000.0),
+            "voltage" => dpm.voltage.map(|v| v as f64),
+            _ => None,
+        },
+    }
+}
+
+/// Inserts a live sample, keeping the buffer sorted by `(ts, source)`
+///
+/// Arrival order may differ from timestamp order. A repeated key replaces the earlier
+/// observation. Samples outside the window relative to the newest sample are dropped.
+pub fn push_metric(m: Metrics) {
+    with_state(|s| {
+        let key = (m.ts(), m.source());
+        match s
+            .metrics
+            .binary_search_by_key(&key, |sample| (sample.ts(), sample.source()))
+        {
+            Ok(pos) => s.metrics[pos] = m,
+            Err(pos) => s.metrics.insert(pos, m),
+        }
+        let Some(newest) = s.metrics.last().map(|x| x.ts().0) else {
+            return;
+        };
+        let from = newest - s.window;
+        let cut = s.metrics.partition_point(|x| x.ts().0 < from);
+        if cut > 0 {
+            s.metrics.drain(..cut);
+        }
+    });
 }
 
 /// Record that the user explicitly toggled metric `key` (on or off). A
@@ -402,7 +441,7 @@ pub fn from_iso(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charge_system_common_model::ChargeStatus;
+    use charge_system_common_model::{ChargeStatus, DpmSelection, MeterValueSelection, Ts};
 
     #[test]
     fn dur_formats() {
@@ -462,5 +501,132 @@ mod tests {
             push_event_local(entry(i as i64, status));
         }
         assert_eq!(with_state(|s| s.events.len()), MAX_EVENTS);
+    }
+
+    #[test]
+    fn metric_value_of_filters_by_source() {
+        let mv = Metrics::MeterValues(MeterValueSelection {
+            ts: Ts(0),
+            energy: Some(1_000),
+            power: Some(7_000),
+            voltage: Some(230),
+            temperature: Some(25),
+        });
+        let dpm = Metrics::DpmData(DpmSelection {
+            ts: Ts(0),
+            power: Some(7_400),
+            voltage: Some(234),
+        });
+        assert_eq!(
+            metric_value_of("power", MetricSource::MeterValues, &mv),
+            Some(7.0)
+        );
+        assert_eq!(metric_value_of("power", MetricSource::DpmData, &mv), None);
+        assert_eq!(
+            metric_value_of("power", MetricSource::DpmData, &dpm),
+            Some(7.4)
+        );
+        assert_eq!(
+            metric_value_of("power", MetricSource::MeterValues, &dpm),
+            None
+        );
+        // DPM carries neither temperature nor energy.
+        assert_eq!(metric_value_of("temp", MetricSource::DpmData, &dpm), None);
+        assert_eq!(metric_value_of("energy", MetricSource::DpmData, &dpm), None);
+    }
+
+    #[test]
+    fn push_metric_keeps_buffer_sorted_and_trims_window() {
+        with_state(|s| {
+            s.metrics.clear();
+            // Wide enough to keep every sample pushed below.
+            s.window = 100_000;
+        });
+        // Out-of-order arrival across both sources.
+        for (ts, source) in [
+            (5_000, MetricSource::MeterValues),
+            (3_000, MetricSource::DpmData),
+            (4_000, MetricSource::MeterValues),
+            (9_000, MetricSource::DpmData),
+        ] {
+            let m = match source {
+                MetricSource::MeterValues => Metrics::MeterValues(MeterValueSelection {
+                    ts: Ts(ts),
+                    ..Default::default()
+                }),
+                MetricSource::DpmData => Metrics::DpmData(DpmSelection {
+                    ts: Ts(ts),
+                    ..Default::default()
+                }),
+            };
+            push_metric(m);
+        }
+        with_state(|s| {
+            let tss: Vec<i64> = s.metrics.iter().map(|m| m.ts().0).collect();
+            assert_eq!(tss, vec![3_000, 4_000, 5_000, 9_000]);
+            s.window = 1_000;
+        });
+        // A newer sample trims whatever fell out of the window
+        // (newest = 10_000, window = 1_000 → keep ts >= 9_000).
+        push_metric(Metrics::MeterValues(MeterValueSelection {
+            ts: Ts(10_000),
+            ..Default::default()
+        }));
+        with_state(|s| {
+            let tss: Vec<i64> = s.metrics.iter().map(|m| m.ts().0).collect();
+            assert_eq!(tss, vec![9_000, 10_000]);
+            // Leave the global state as found for the other tests.
+            s.metrics.clear();
+            s.window = DEFAULT_WINDOW_MS;
+        });
+    }
+
+    #[test]
+    fn push_metric_orders_and_replaces_by_source() {
+        with_state(|s| {
+            s.metrics.clear();
+            s.window = 100_000;
+        });
+        let sample = |ts, source, power| match source {
+            MetricSource::MeterValues => Metrics::MeterValues(MeterValueSelection {
+                ts: Ts(ts),
+                power: Some(power),
+                ..Default::default()
+            }),
+            MetricSource::DpmData => Metrics::DpmData(DpmSelection {
+                ts: Ts(ts),
+                power: Some(power),
+                ..Default::default()
+            }),
+        };
+        push_metric(sample(5_000, MetricSource::DpmData, 2_000));
+        push_metric(sample(5_000, MetricSource::MeterValues, 1_000));
+        push_metric(sample(4_000, MetricSource::DpmData, 500));
+        // Same key as the first CP sample: replace it, do not duplicate it.
+        push_metric(sample(5_000, MetricSource::MeterValues, 7_000));
+
+        with_state(|s| {
+            let keys: Vec<(i64, MetricSource)> =
+                s.metrics.iter().map(|m| (m.ts().0, m.source())).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    (4_000, MetricSource::DpmData),
+                    (5_000, MetricSource::MeterValues),
+                    (5_000, MetricSource::DpmData),
+                ]
+            );
+            let cp = s
+                .metrics
+                .iter()
+                .find(|m| m.source() == MetricSource::MeterValues && m.ts() == Ts(5_000))
+                .unwrap();
+            assert_eq!(
+                metric_value_of("power", MetricSource::MeterValues, cp),
+                Some(7.0)
+            );
+            s.metrics.clear();
+            s.window = DEFAULT_WINDOW_MS;
+        });
     }
 }

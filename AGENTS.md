@@ -4,7 +4,8 @@ The charge system is a Rust OCPP 1.6 server for a home EV charge point (CP).
 The `charge-system-server` crate talks OCPP to the CP over a websocket
 (`ocpp_rs`), keeps charging sessions and schedules in SQLite (`rusqlite`),
 hosts a **web app** (REST + SSE + static files) under `crates/server/src/webserver/`,
-and pushes unix-socket notifications to a local OLED status app.
+and pushes notifications to a local status app over the unix socket
+notification channel.
 
 > **Reference: WASM frontend.** Read `docs/wasm-frontend.md` before touching
 > `crates/server/src/webserver/`, the front end (`crates/web-app`), or the
@@ -18,8 +19,11 @@ and pushes unix-socket notifications to a local OLED status app.
   `set-server-ip`, …).
 - `crates/charge-system-common-model` (dir `common_model/`) — **everything
   shared amongst multiple crates: types AND logic.** Contains `Ts`,
-  `MeterValueSelection` (+ its OCPP conversion, behind the `server` feature),
-  the BMS model (`bms` module: `Bms`, `SoC`, `SoCProgress`), the unix-socket
+  `MeterValueSelection` (the CP meter values) and `DpmSelection` (the
+  mains counter sample, relayed by the CP as OCPP `DataTransfer`),
+  wrapped by the `Metrics` enum (`MeterValues` / `DpmData`) + `MetricSource`
+  in the `notification` module, the BMS model (`bms` module: `Bms`, `SoC`,
+  `SoCProgress`), the unix-socket
   wire contract (`notification` module: `Notification` — with its SSE helpers
   `name()`/`to_sse_data()` —, `ChargeStatus`, `ChargeSystemConnectionState`,
   `UNIX_SOCKET_PATH`), and the scheduling/charging-plan computation (`plan`
@@ -29,14 +33,14 @@ and pushes unix-socket notifications to a local OLED status app.
   requested plan + its computed schedule periods — the payload of
   `Notification::ChargingPlan`), `RemainingDurationEnergy`) needed by the
   server and the web app. Must stay buildable standalone (own
-  `version`/`edition`, no workspace inheritance) — it is pulled by the OLED
-  repo via git.
+  `version`/`edition`, no workspace inheritance) — it is pulled via git by
+  the external repo that consumes the unix socket notification channel.
 - `crates/charge-system-web-model` (dir `web_model/`) — **webapp-only** types
   & logic: the web/HTTP+SSE wire contract: `ServerState`, `EventLogEntry`,
-  ring limits (`MAX_METER_VALUES`, `MAX_EVENTS`) (the SSE events themselves
+  ring limits (`MAX_METRICS`, `MAX_EVENTS`) (the SSE events themselves
   are `common_model::Notification`s — there is no more `StreamEvent` relay
-  type). Depends on `common_model`; every shared type is used directly from
-  there (no re-exports anywhere in this workspace).
+  type). Depends on `common_model` but does not re-export its types; consumers
+  import them from `common_model`'s root re-exports where available.
 - `crates/charge-system-web-mock` (dir `web_mock/`) — **UI development
   harness** for the WASM front end. Serves synthetic charging data with the
   same wire types for fast UI iteration without hardware. **Not a behavioral
@@ -46,7 +50,16 @@ and pushes unix-socket notifications to a local OLED status app.
     `POST /__control/plan`, `POST /__control/soc/<f32>`,
     `POST /__control/disconnect`, `POST /__control/scenario/<name>`,
     `POST /__control/manual`, `POST /__control/chaos/<probability>`,
+    `POST /__control/other_load/<watts>` (other-loads baseline added to
+    every mains sample; default 320 W, deliberately unlike `STATIC_LOSS`),
     `GET /__control/state`.
+  - Metrics: every meter value is paired with a `DpmData` sample (same
+    timestamp/cadence), built from the *true* CP state, not the gapped
+    report. The MV report carries the EV import (~7 kW charging); the CP
+    draws that plus its static loss (`bms::STATIC_LOSS`), and mains
+    power = CP draw + other loads, mains voltage = the supply voltage —
+    so mains >= CP always (the mains counter feeds the CP; feeder drop on
+    the ~12 m line). `idle` emits mains-only samples.
   - Scenarios: `loop` (default), `idle`, `error`, `deadline`, `disconnected`.
     CLI: `cargo run -- [port] [--scenario <name>]`.
 - `crates/web-app/` — the WASM front end. A regular workspace **member**
@@ -76,8 +89,13 @@ and pushes unix-socket notifications to a local OLED status app.
   `Webserver::new` — which `main.rs` runs *before* the dispatcher — so the
   startup `BmsUpdate` from `Evse::new` is not missed.
 - `world.rs` — `World`: the webserver's in-memory state (BMS copy, event
-  log, meter values, and the plan currently in effect on the EVSE, recorded
-  from `Notification::ChargingPlan`). Event-log retention (`push_event`)
+  log, metric samples, and the plan currently in effect on the EVSE, recorded
+  from `Notification::ChargingPlan`). Metric samples live in a `BTreeMap`
+  keyed by `(Ts, MetricSource)` — both sources carry their own device clock
+  (the DPM timestamps come from the mains counter), so arrival order is
+  not timestamp order; the source in the key lets both sources share a
+  millisecond. Retention caps at `MAX_METRICS` (oldest evicted first) and
+  `/api/metrics` is a plain range query. Event-log retention (`push_event`)
   keeps entries capped at `MAX_EVENTS` — the web app mirrors this rule
   client-side.
 
@@ -86,7 +104,8 @@ and pushes unix-socket notifications to a local OLED status app.
   (`common_model/src/bms.rs`) store full-precision ratios; `Display`
   multiplies by 100. The web model, plan math, and the frontend follow this
   (the UI renders `* 100`, plan requests send a fraction). SoC reaches the
-  web app / OLED app through `Notification::BmsUpdate(Bms)` — emitted at
+  web app and the unix socket notification consumers through
+  `Notification::BmsUpdate(Bms)` — emitted at
   startup, on init-SoC set and on **session start** (where `initial_energy`
   changes). During charging the live SoC rides on `BmsUpdate` notifications
   (broadcast by `evse.rs` on session progress) and is kept fresh from
@@ -96,19 +115,35 @@ and pushes unix-socket notifications to a local OLED status app.
   cleared by Blocking/Unlimited). The status tab's *Session energy* tile is
   computed from the BMS (`current − initial`). Don't reintroduce percent on
   the wire.
-- **The sample type is `charge_system_common_model::MeterValueSelection`**
-  (all-Option numeric fields, `ts: Ts`). It is the EVSE's focused subset of
-  the OCPP `MeterValue` (originally for logging), shared by the server, the
-  web app, and the OLED app — every crate imports it directly from
-  `common_model`. The SSE `metrics` event carries one `MeterValueSelection`.
+- **The sample types are `MeterValueSelection` (CP meter values) and
+  `DpmSelection` (mains counter sample), wrapped by `Metrics`.**
+  Both are all-Option numeric fields + `ts: Ts`, defined in
+  `charge-system-common-model` and imported directly from there by every
+  crate. `Notification::Metrics(Metrics)` carries either variant
+  (`Metrics::MeterValues` / `Metrics::DpmData`), tagged on the wire
+  (`{"MeterValues":{…}}` / `{"DpmData":{…}}`) under the SSE event name
+  `metrics` and in `/api/metrics` responses. `DpmSelection` carries power +
+  voltage only (no energy: the mains cumulative register is not
+  informative, and the installation is single-phase). The DPM data arrives
+  as OCPP `DataTransfer` payloads relayed by the CP (`ocpp.rs` →
+  `evse.rs::have_dpm_data`, which notifies every valid sample — malformed
+  device timestamps are rejected; a newly connected client must see the
+  latest values, and unchanged values are plottable data, not silence).
+  **Both sources carry their own device clock**:
+  storage and the client buffer stay sorted by `(ts, source)`, never by
+  arrival order (see `world.rs`). Repeated keys replace the earlier sample.
+  `Metrics::energy()` is `None` for DPM data, so
+  only CP meter values feed the BMS `current_energy`.
 - **Crate split rule:** `charge-system-web-model` holds only what is
   pertinent to the web app; anything shared by multiple crates (types *and*
   logic — e.g. plan/schedule computation) lives in
   `charge-system-common-model`.
-- **No re-export modules / hubs** (user preference, 2026-10-31): every type
-  is `use`d from the crate that defines it (e.g.
-  `charge_system_common_model::…`). Do not reintroduce convenience `pub use`
-  shims between crates — a type has exactly one canonical path.
+- **Use `common_model` root re-exports; no intermediary re-export hubs**:
+  import shared types from `charge_system_common_model` when they are
+  re-exported at its root (e.g. `DpmSelection`, `Metrics`, `Notification`).
+  Do not add convenience `pub use` shims in `web_model` or other intermediary
+  crates. Module paths remain appropriate for items not re-exported at the
+  `common_model` root and for crate-internal imports.
 - **The plan the EVSE notifies is what everyone shows.** The web app
   previews locally with `PlanPreview::try_from`; `/api/plans/apply` only
   sends a command to the EVSE (which computes the OCPP schedule from its own
@@ -138,6 +173,20 @@ and pushes unix-socket notifications to a local OLED status app.
 - The frontend is the Rust→WASM app in `crates/web-app` (no framework,
   hand-rolled canvas plotter); it shares the exact wire types with the server
   via `web_model`/`common_model` (see `docs/wasm-frontend.md`).
+- **Metrics charts plot both sources on one chart.** The power and voltage
+  charts draw two series — mains (`DpmData`) first, then CP
+  (`MeterValues`) on top, so the CP line is never covered (mains
+  power/voltage always run >= the CP's) — on a shared time and y axis,
+  with a click-to-hide legend and a scrub tooltip
+  that snaps to the nearest timestamp (vertical crosshair) and lists every
+  visible series' value at that instant (no row for a series without a
+  sample near the crosshair; the popup survives data redraws). Each source is downsampled
+  separately (bucketing the mixed buffer would average CP and mains
+  values into fiction); energy keeps its last-in-bucket aggregation. The
+  status tiles read the newest `MeterValues` sample only (both sources
+  interleave in the buffer). `state::metric_value_of(key, source, sample)`
+  is the single value-extraction point; the client buffer stays sorted by
+  `(ts, source)` on insert (`state::push_metric`).
 
 ## Build & run
 Layout: virtual workspace, all crates flat under `crates/` (rust-analyzer
@@ -151,11 +200,14 @@ cargo run -- run                         # run the server (web 9080 / OCPP 9000;
 cargo run -- reboot                      # one-shot OCPP command, then exit
 cargo test                               # server unit tests
 cargo clippy --workspace                 # all crates
-cd crates/web_mock && cargo run          # UI dev harness: synthetic data (port 9180)
+cd crates/web_mock && cargo run          # UI dev harness: synthetic data (0.0.0.0:9180,
+                                         #   reachable from a phone on the LAN)
                                          #   --scenario loop|idle|error|deadline|disconnected
                                          #   control: POST /__control/status/Charging etc.
 cd crates/web-app && wasm-pack build --target web --out-dir ../../static/wasm \
   --profile release-slim
+                                         # emits charge_system_web_app.js + _bg.wasm
+                                         # (bundle name follows the crate name)
 ```
 `release-slim` (defined at the workspace root) is the size-optimized profile
 for the wasm build: cargo has no per-package profiles, so a member crate uses
@@ -166,13 +218,12 @@ a named workspace profile instead.
   graph. `charge-system-common-model`'s OCPP conversion is behind its
   `server` feature (server-only); the web app depends on it *without* that
   feature.
-- `charge-system-common-model` is consumed by an external repo (the OLED app)
-  via git, so its manifest must not use workspace-inherited `version`/`edition`,
-  and public API changes are breaking for that repo (e.g. the removal of
-  `ChargeProgress` entirely — consumers now get live SoC from `BmsUpdate`
-  notifications and meter values; `ChargePointConnectionState` was renamed
-  `ChargeSystemConnectionState`; `Notification::MeterValues` was renamed
-  `Notification::Metrics` with SSE event name `meter_values` → `metrics`).
+- `charge-system-common-model` is consumed by an external repo (the unix
+  socket notification channel's status app) via git, so its manifest must
+  not use workspace-inherited `version`/`edition`, and public API changes
+  are breaking for that repo. `Notification::Metrics` carries the tagged
+  `Metrics` enum (`{"MeterValues":{…}}` / `{"DpmData":{…}}`) on REST + SSE;
+  the unix socket itself skips `Metrics`, so its wire contract is unchanged.
 - `u64` (energy, battery capacity) crosses wasm-bindgen as JS `BigInt`; keep
   the JS-facing surface on `i64`/`f64`.
 - `Cross.toml` configures ARM cross-compilation for the CP host; the wasm
@@ -180,6 +231,15 @@ a named workspace profile instead.
 - Static files are served with `Cache-Control: no-cache` (revalidate every
   load, ETag → 304 when unchanged) — phone browsers otherwise heuristically
   cache `styles.css`/JS and keep serving stale copies across dev iterations.
+- The wasm bundle name follows the crate name: the build above emits
+  `static/wasm/charge_system_web_app.js` + `charge_system_web_app_bg.wasm`,
+  and `static/index.html` imports exactly that path. Always build with the
+  documented command, verbatim (incl. `--profile release-slim` — a dev
+  build works but is large and slow). If the crate is ever renamed or
+  `--out-name` is passed, update the `index.html` import to match: a stale
+  import loads an old/mismatched bundle, wasm init rejects, and the page
+  sits at its static defaults (connection dot never leaves its initial
+  state) with the error visible only on the plan tab / in the console.
 - Charging-plan notifications are emitted from `evse.rs`
   (`compute_charging_plan` → `set_charging_schedule` → `notify_charging_plan`)
   as an `AppliedChargingPlan`: the plan actually applied + its computed
@@ -195,10 +255,11 @@ a named workspace profile instead.
   fields; applying over an active Deadline/Asap plan asks for confirmation).
   The countdown also runs before the plan starts, showing the *charging time*
   still to come. A fallback full refresh covers the race where the event
-  arrives before the first `/api/state` snapshot. This extends the OLED unix
-  socket contract — **`NoLimit` was renamed `Unlimited` (breaking: the JSON
-  wire string changed)** and `Blocking` is now a server-applied state; the
-  OLED repo must update its common_model git dep and handle both.
+  arrives before the first `/api/state` snapshot. This extends the unix
+  socket notification contract — **`NoLimit` was renamed `Unlimited`
+  (breaking: the JSON wire string changed)** and `Blocking` is now a
+  server-applied state; the external consumer repo must update its
+  common_model git dep and handle both.
 - CP commands (`cmd_tx`, wrapped in `CommandSender`) are consumed only inside
   the dispatcher's OCPP listen loop — i.e. **only while the CP websocket is
   connected**. While the CP is disconnected they queue in the mpsc (capacity
@@ -214,6 +275,7 @@ a named workspace profile instead.
 - The shared notification channel (`main.rs`, capacity 64) fans out to the
   unix-socket notifier, the recording task and one SSE subscriber per
   connection; each subscriber gets its own window, a lagging consumer
-  resyncs from the REST snapshot. The unix-socket notifier (the OLED wire
-  contract) forwards only `Status`, `BmsUpdate`, `Connection` and
-  `ChargingPlan` — the high-rate `Metrics` are skipped (`unix_socket.rs`).
+  resyncs from the REST snapshot. The unix-socket notifier (the unix socket
+  notification wire contract) forwards only `Status`, `BmsUpdate`,
+  `Connection` and `ChargingPlan` — the high-rate `Metrics` are skipped
+  (`unix_socket.rs`).

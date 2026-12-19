@@ -11,6 +11,9 @@ pub mod plot;
 pub mod state;
 pub mod ui;
 
+#[cfg(test)]
+wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
 use wasm_bindgen::prelude::*;
 
 /// Report a panic to the console AND on-screen, so it is visible even on a
@@ -39,7 +42,8 @@ fn install_panic_hook() {
     }));
 }
 
-#[wasm_bindgen(start)]
+// Avoid exporting `main` into the test harness, which exports its own `main`.
+#[cfg_attr(not(test), wasm_bindgen(start))]
 pub fn main() {
     install_panic_hook();
     ui::init();
