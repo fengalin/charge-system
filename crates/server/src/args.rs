@@ -7,9 +7,6 @@ pub struct Args {
     #[clap(long, help = "battery capacity (Wh)", default_value_t = 48_100)]
     pub battery_capacity: u32,
 
-    #[clap(long, help = "charging plan power limit (W)", default_value_t = 7_400)]
-    pub power_limit: u32,
-
     #[clap(long, help = "port of the OCPP server", default_value_t = 9000)]
     pub ocpp_port: u16,
 
@@ -25,12 +22,6 @@ pub struct Args {
 
     #[clap(long, help = "port of the web server", default_value_t = 9080)]
     pub webserver_port: u16,
-
-    #[clap(
-        long,
-        help = "generate short logs: no timestamps, no modules. Suitable for a systemd unit"
-    )]
-    pub short_logs: bool,
 }
 
 impl From<&Args> for Bms {
