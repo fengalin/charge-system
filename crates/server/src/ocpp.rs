@@ -324,11 +324,13 @@ impl OcppInterface {
             return res;
         }
 
-        for command in self
+        let ts = Utc::now().timestamp_millis();
+        for (idx, command) in self
             .pending_commands
             .pop_front()
             .into_iter()
             .chain(evse.pop_command())
+            .enumerate()
         {
             use CommandToChargingPoint::*;
             let actions = match command {
@@ -467,11 +469,8 @@ impl OcppInterface {
                 }
             };
 
-            for action in actions.into_iter() {
-                let call = Call::new(
-                    format!("{}.charge-system", Utc::now().timestamp_millis()),
-                    action,
-                );
+            for (sub_idx, action) in actions.into_iter().enumerate() {
+                let call = Call::new(format!("{ts}-{idx}-{sub_idx}.charge-system"), action);
                 match self
                     .call_response_tracker
                     .send_call(call)
