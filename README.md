@@ -5,7 +5,7 @@
     <source media="(prefers-color-scheme: light)"
             srcset="static/charge-system-logo-light-bg.svg">
     <img src="static/charge-system-logo-light-bg.svg"
-         alt="Charge System logo" width="320">
+         alt="Charge System logo" width="900">
   </picture>
 </p>
 
