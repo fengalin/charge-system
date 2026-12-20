@@ -124,14 +124,10 @@ pub const METRICS: &[MetricDef] = &[
         integer: false,
         aggregate: Aggregate::Average,
         series: &[
-            // Color families follow the data origin, not the metric: the CP
-            // is warm (orange power, yellow voltage), the mains cool
-            // (green power, purple voltage) — so similar hues never mean
-            // opposite origins across charts.
             SeriesDef {
                 source: MetricSource::DpmData,
                 label: "Mains",
-                color: "#4cc38a",
+                color: "#5aa9e6",
             },
             SeriesDef {
                 source: MetricSource::MeterValues,
@@ -180,7 +176,7 @@ pub const METRICS: &[MetricDef] = &[
         series: &[SeriesDef {
             source: MetricSource::MeterValues,
             label: "CP",
-            color: "#5aa9e6",
+            color: "#e99b8c",
         }],
     },
 ];
@@ -264,10 +260,9 @@ enum PointerKind {
 }
 
 impl Chart {
-    /// Create the `chart-wrap`/`chart-box`/canvas DOM (same shape the old TS
-    /// built), plus the title/legend header, crosshair, and tooltip, and size
-    /// the backing store to the box. Multi-series legends share the title row
-    /// to keep the charts compact on phones.
+    /// Creates a chart's DOM and sizes its canvas.
+    ///
+    /// The legend shares the title row to keep charts compact on phones.
     fn new(m: &MetricDef) -> Self {
         let host = dom::el_html("charts");
         let wrap = dom::create("div");
@@ -279,8 +274,6 @@ impl Chart {
         dom::set_text(&h, &format!("{} ({})", m.label, m.unit));
         header.append_child(&h).expect("append title");
 
-        // Legend: one click-to-hide entry per series. Single-series charts
-        // skip it — the title already says what the line is.
         let legend = dom::create("div");
         dom::add_class(&legend, "chart-legend");
         for ser in m.series {
@@ -293,24 +286,30 @@ impl Chart {
             dom::set_text(&label, ser.label);
             item.append_child(&dot).expect("append dot");
             item.append_child(&label).expect("append label");
-            let item2 = item.clone();
-            let key = m.key.to_string();
-            let source = ser.source;
-            dom::add_listener(&item, "click", move |_e| {
-                with_charts(|charts| {
-                    if let Some(chart) = charts.get_mut(&key) {
-                        if chart.hidden_series.contains(&source) {
-                            chart.hidden_series.retain(|s| *s != source);
-                            dom::remove_class(&item2, "off");
-                        } else {
-                            chart.hidden_series.push(source);
-                            dom::add_class(&item2, "off");
-                        }
+
+            if m.series.len() > 1 {
+                dom::add_class(&item, "clickable");
+                dom::add_listener(&item, "click", {
+                    let item2 = item.clone();
+                    let key = m.key.to_string();
+                    let source = ser.source;
+                    move |_e| {
+                        with_charts(|charts| {
+                            if let Some(chart) = charts.get_mut(&key) {
+                                if chart.hidden_series.contains(&source) {
+                                    chart.hidden_series.retain(|s| *s != source);
+                                    dom::remove_class(&item2, "off");
+                                } else {
+                                    chart.hidden_series.push(source);
+                                    dom::add_class(&item2, "off");
+                                }
+                            }
+                        });
+                        // Redraw with the new visibility (cheap: event-driven).
+                        sync();
                     }
                 });
-                // Redraw with the new visibility (cheap: event-driven).
-                sync();
-            });
+            }
             legend.append_child(&item).expect("append legend item");
         }
 
@@ -330,9 +329,7 @@ impl Chart {
         chart_box.append_child(&canvas).expect("append canvas");
         chart_box.append_child(&xhair).expect("append xhair");
         chart_box.append_child(&tip).expect("append tip");
-        if m.series.len() > 1 {
-            header.append_child(&legend).expect("append legend");
-        }
+        header.append_child(&legend).expect("append legend");
         wrap.append_child(&header).expect("append header");
         wrap.append_child(&chart_box).expect("append box");
         host.append_child(&wrap).expect("append wrap");
@@ -1287,6 +1284,19 @@ mod tests {
         METRICS.iter().find(|m| m.key == key).unwrap()
     }
 
+    fn legend_items() -> Vec<Element> {
+        let nodes = dom::query_all("#charts .chart-legend-item");
+        (0..nodes.length())
+            .map(|i| {
+                nodes
+                    .item(i)
+                    .expect("legend item")
+                    .dyn_into::<Element>()
+                    .expect("legend element")
+            })
+            .collect()
+    }
+
     /// Build points from inter-sample spacings (seconds→ms), starting at t=0.
     fn pts(spacings_s: &[i64]) -> Vec<(i64, f64)> {
         let mut t = 0i64;
@@ -1556,6 +1566,24 @@ mod tests {
         let xhair = c.xhair.unchecked_ref::<Element>();
         assert_eq!(xhair.tag_name(), "DIV");
         assert!(xhair.class_list().contains("chart-xhair"));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn single_series_legend_is_display_only() {
+        let _fixture = BrowserFixture::new();
+        let _chart = Chart::new(metric("energy"));
+        let items = legend_items();
+        assert_eq!(items.len(), 1);
+        assert!(!dom::has_class(&items[0], "clickable"));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn multi_series_legend_is_clickable() {
+        let _fixture = BrowserFixture::new();
+        let _chart = Chart::new(metric("power"));
+        let items = legend_items();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| dom::has_class(item, "clickable")));
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
