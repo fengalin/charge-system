@@ -431,8 +431,6 @@ impl OcppInterface {
                 }
                 SetServerAddress(address) => {
                     info!(address, "<< setting server");
-                    evse.permanent_0w_set();
-                    // see comment about reboot above
                     vec![
                         Action::ChangeConfiguration(call::ChangeConfiguration {
                             key: "CS_URL".to_string(),
