@@ -229,7 +229,9 @@ The hand-rolled plotter supports one or two metric sources per chart:
   Keys with samples from both sources (**power, voltage**) draw **two
   series on the same chart** — mains (`DpmData`) first, then CP
   (`MeterValues`) on top, so the CP line is never covered — on a shared
-  time and y axis, with a click-to-hide legend.
+  time and y axis.
+- Every chart shows a legend, click-to-hide for multiple series and
+  display-only for a single series.
 - The scrub tooltip snaps to the nearest **timestamp** (vertical
   crosshair) and lists every visible series' value at that instant — a
   series with no sample within the snap radius (`SNAP_PX`) gets no row,
@@ -261,15 +263,13 @@ The hand-rolled plotter supports one or two metric sources per chart:
   (`y_ticks`); fractional metrics keep equal divisions, with label
   precision following the tick step (`tick_label`) so narrow ranges don't
   collapse to duplicate labels.
-- Fixed colors per series, by data origin: the CP is warm (power
-  `#f2994a` orange, voltage `#e6b45a` yellow), the mains cool (power
-  `#4cc38a` green, voltage `#c58af0` purple) — similar hues never mean
-  opposite origins across charts; energy `#5aa9e6`, temp `#e0705a`
-  (single-series charts). 1.5 px line. Area fills only on single-series
-  charts —
-  stacked translucent fills of two overlapping series just muddy the
-  chart; when present, fills are drawn first and lines on top, so a fill
-  never washes over another series' line.
+- Fixed colors per series. On shared charts, the CP is warm (power
+  `#f2994a` orange, voltage `#e6b45a` yellow) and the mains cool (power
+  `#5aa9e6` blue, voltage `#c58af0` purple). Single-series energy is
+  `#e99b8c` light salmon and temperature `#e0705a`. Lines are 1.5 px. Area
+  fills only on single-series charts — stacked translucent fills of two
+  overlapping series just muddy the chart. When present, fills are drawn
+  first and lines on top, so a fill never washes over another series' line.
 - Responsive: canvas sized to its container; redraw on window resize + on
   data change. `devicePixelRatio` scaling for crisp lines.
 - Live: append on SSE `metrics` (sorted insert by `(ts, source)` — both
