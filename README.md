@@ -24,13 +24,20 @@ Screenshots of the status, plan, and metrics tabs will be added here.
 
 ## Build and run
 
-Requirements: Rust, `wasm-pack`, and SQLite development files (`libsqlite3-dev`
-on Debian/Ubuntu).
+Requirements: Rust and SQLite development files (`libsqlite3-dev` on
+Debian/Ubuntu).
+
+Install `wasm-pack` once:
 
 ```sh
-cd crates/web-app
-wasm-pack build --target web --out-dir ../../static/wasm --profile release-slim
-cd ../..
+cargo install wasm-pack
+```
+
+Build the frontend and start the server:
+
+```sh
+wasm-pack build crates/web-app --target web --out-dir ../../static/wasm \
+  --profile release-slim
 cargo run
 ```
 
