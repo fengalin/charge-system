@@ -703,12 +703,6 @@ impl Evse {
         }
     }
 
-    /// Call this when a permanent 0 W (Blocking) schedule was set
-    pub fn permanent_0w_set(&mut self) {
-        self.charging_schedule = ChargingSchedule::new_blocking_active();
-        self.set_charging_schedule();
-    }
-
     fn notif_session_progress(&self, ts: DateTime<Utc>) {
         if let Some(ref cs) = self.charging_session
             && !cs.is_complete()
