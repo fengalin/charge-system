@@ -207,7 +207,7 @@ must **not** use `#[serde(skip_serializing_if)]`: every field is written
   `js-sys` (fetch + JSON go through `web_sys`/`js_sys` — no `gloo-net`),
   `charge-system-web-model` + `charge-system-common-model` (the shared types),
   `serde`/`serde_json`, `chrono` (epoch-millis → local formatting).
-- Output: `wasm-pack build --target web --out-dir ../../static/wasm
+- Output: `wasm-pack build crates/web-app --target web --out-dir ../../static/wasm
   --profile release-slim` →
   `static/wasm/charge_system_web_app.js` + `charge_system_web_app_bg.wasm`
   (the bundle name follows the crate name). `index.html` loads
@@ -347,8 +347,8 @@ never override it.
 ```
 cargo build                       # server (unchanged command)
 # frontend:
-pushd crates/web-app && wasm-pack build --target web \
-  --out-dir ../../static/wasm --profile release-slim && popd
+wasm-pack build crates/web-app --target web \
+  --out-dir ../../static/wasm --profile release-slim
 cargo run -- run                 # serves static/ (incl. wasm/) via ServeDir
 ```
 Dev: `wasm-pack build --dev` + `watch` via `cargo watch` on the crate.

@@ -202,12 +202,12 @@ cargo run -- run                         # run the server (web 9080 / OCPP 9000;
 cargo run -- reboot                      # one-shot OCPP command, then exit
 cargo test                               # server unit tests
 cargo clippy --workspace                 # all crates
-cd crates/web_mock && cargo run          # UI dev harness: synthetic data (0.0.0.0:9180,
+cargo run -p charge-system-web-mock      # UI dev harness: synthetic data (0.0.0.0:9180,
                                          #   reachable from a phone on the LAN)
                                          #   --scenario loop|idle|error|deadline|disconnected
                                          #   starts on first SSE connection unless --no-wait is passed
                                          #   control: POST /__control/status/Charging etc.
-cd crates/web-app && wasm-pack build --target web --out-dir ../../static/wasm \
+wasm-pack build crates/web-app --target web --out-dir ../../static/wasm \
   --profile release-slim
                                          # emits charge_system_web_app.js + _bg.wasm
                                          # (bundle name follows the crate name)

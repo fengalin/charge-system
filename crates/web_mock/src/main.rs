@@ -2,7 +2,7 @@
 //!
 //! Serves the front-end-facing HTTP surface (JSON REST + SSE) using the SAME
 //! shared types (`charge-system-web-model` / `charge-system-common-model`)
-//! and JSON wire format as the server's webserver, plus `../../static`.
+//! and JSON wire format as the server's webserver, plus the repository's `static/`.
 //!
 //! **This is NOT a behavioral replica of the server.** It bypasses OCPP, the
 //! dispatcher, the command queue, and the EVSE entirely. Use `client_simu` +
@@ -88,8 +88,7 @@ use charge_system_common_model::{
 };
 use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METRICS, ServerState};
 
-// Relative to the CWD when run via `cd crates/web_mock && cargo run`.
-const STATIC_DIR: &str = "../../static";
+const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../static");
 const BROADCAST_CAPACITY: usize = 512;
 
 // ---------------------------------------------------------------------
