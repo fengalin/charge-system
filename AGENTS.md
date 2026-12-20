@@ -61,7 +61,9 @@ notification channel.
     so mains >= CP always (the mains counter feeds the CP; feeder drop on
     the ~12 m line). `idle` emits mains-only samples.
   - Scenarios: `loop` (default), `idle`, `error`, `deadline`, `disconnected`.
-    CLI: `cargo run -- [port] [--scenario <name>]`.
+    CLI: `cargo run -- [port] [--scenario <name>] [--no-wait]`.
+    The first SSE client starts the scenario, which keeps running across
+    later disconnects. `--no-wait` starts it immediately for headless tests.
 - `crates/web-app/` — the WASM front end. A regular workspace **member**
   (the editor's rust-analyzer indexes the repo as one workspace root, so it
   must not be split out); built to wasm with wasm-pack, see Build & run.
@@ -203,6 +205,7 @@ cargo clippy --workspace                 # all crates
 cd crates/web_mock && cargo run          # UI dev harness: synthetic data (0.0.0.0:9180,
                                          #   reachable from a phone on the LAN)
                                          #   --scenario loop|idle|error|deadline|disconnected
+                                         #   starts on first SSE connection unless --no-wait is passed
                                          #   control: POST /__control/status/Charging etc.
 cd crates/web-app && wasm-pack build --target web --out-dir ../../static/wasm \
   --profile release-slim

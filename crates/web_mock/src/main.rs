@@ -44,7 +44,11 @@
 //! - `deadline`: Available with a Deadline plan scheduled for later today
 //! - `disconnected`: alternates SSE connect/disconnect every 10 s
 //!
-//! CLI: `cargo run -- [port] [--scenario <name>]`
+//! CLI: `cargo run -- [port] [--scenario <name>] [--no-wait]`
+//!
+//! History is seeded at startup. The scenario waits for the first SSE client
+//! by default, then keeps running across client disconnects. `--no-wait`
+//! starts the scenario immediately for headless tests.
 //!
 //! Listens on `0.0.0.0:<port>` (default 9180) so a phone on the LAN can
 //! reach the UI — dev-only tool, the /__control endpoints are open to the
@@ -57,6 +61,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 
 use axum::Json;
@@ -71,7 +76,7 @@ use charge_system_common_model::PlanPreview;
 use chrono::{DateTime, Duration, Utc};
 use futures::stream;
 use serde::Deserialize;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
 use tower_http::ServiceExt;
 use tower_http::services::ServeDir;
 use tracing::{debug, info, warn};
@@ -357,10 +362,46 @@ impl World {
 // State
 // ---------------------------------------------------------------------
 
+struct ScenarioStart {
+    started: AtomicBool,
+    connection: Notify,
+}
+
+impl ScenarioStart {
+    fn new(wait_for_client: bool) -> Self {
+        Self {
+            started: AtomicBool::new(!wait_for_client),
+            connection: Notify::new(),
+        }
+    }
+
+    /// Waits for the first SSE client when required.
+    ///
+    /// Returns immediately once started or in `--no-wait` mode.
+    async fn wait(&self) {
+        if self.started.load(Ordering::Acquire) {
+            return;
+        }
+        info!("waiting for the first SSE client before starting the scenario");
+        while !self.started.load(Ordering::Acquire) {
+            self.connection.notified().await;
+        }
+    }
+
+    /// Releases the scenario start on the first SSE connection.
+    fn client_connected(&self) {
+        if !self.started.swap(true, Ordering::AcqRel) {
+            info!("first SSE client connected, releasing the scenario start");
+            self.connection.notify_one();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     world: Arc<Mutex<World>>,
     front_end_tx: broadcast::Sender<Notification>,
+    scenario_start: Arc<ScenarioStart>,
 }
 
 impl AppState {
@@ -641,6 +682,7 @@ async fn set_init_soc(
 
 async fn stream(State(st): State<AppState>) -> impl IntoResponse {
     let rx = st.front_end_tx.subscribe();
+    st.scenario_start.client_connected();
     debug!("SSE client connected");
     let s = stream::unfold(rx, |mut rx| async move {
         match rx.recv().await {
@@ -873,6 +915,7 @@ impl AppState {
             let mut w = self.world.lock().await;
             w.seed_history();
         }
+        self.scenario_start.wait().await;
 
         loop {
             let (scenario, manual) = {
@@ -1140,10 +1183,10 @@ async fn main() {
         .with(env_filter)
         .init();
 
-    // Parse args: [port] [--scenario <name>]
     let args: Vec<String> = std::env::args().collect();
     let mut port: u16 = 9180;
     let mut scenario = Scenario::Loop;
+    let mut wait_for_client = true;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1159,21 +1202,26 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            "--no-wait" => {
+                wait_for_client = false;
+                i += 1;
+            }
             s if s.parse::<u16>().is_ok() => {
                 port = s.parse().unwrap();
                 i += 1;
             }
             other => {
                 eprintln!("unknown argument: {other}");
-                eprintln!(
-                    "usage: cargo run -- [port] [--scenario loop|idle|error|deadline|disconnected]"
-                );
+                eprintln!(concat!(
+                    "usage: cargo run -- [port] ",
+                    "[--scenario loop|idle|error|deadline|disconnected] [--no-wait]"
+                ));
                 std::process::exit(1);
             }
         }
     }
 
-    info!(port, %scenario, "starting web_mock");
+    info!(port, %scenario, wait_for_client, "starting web_mock");
 
     let (front_end_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
     let world = World {
@@ -1196,6 +1244,7 @@ async fn main() {
     let st = AppState {
         world: Arc::new(Mutex::new(world)),
         front_end_tx,
+        scenario_start: Arc::new(ScenarioStart::new(wait_for_client)),
     };
 
     let drive_st = st.clone();
@@ -1244,5 +1293,48 @@ mod tests {
             assert!(sample.power.unwrap() >= ev_import);
             assert!(sample.voltage.unwrap() >= cp_voltage_v(cp_draw));
         }
+    }
+
+    #[tokio::test]
+    async fn scenario_start_waits_for_first_client_only_once() {
+        let start = Arc::new(ScenarioStart::new(true));
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(10), start.wait())
+                .await
+                .is_err()
+        );
+
+        let connected = start.clone();
+        let (wait, _) = tokio::join!(
+            tokio::time::timeout(StdDuration::from_secs(1), start.wait()),
+            async {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+                connected.client_connected();
+            }
+        );
+        wait.expect("first SSE client releases the scenario start");
+
+        start.client_connected();
+        tokio::time::timeout(StdDuration::from_millis(10), start.wait())
+            .await
+            .expect("scenario start remains released");
+    }
+
+    #[tokio::test]
+    async fn scenario_start_accepts_an_early_client() {
+        let start = Arc::new(ScenarioStart::new(true));
+        start.client_connected();
+        tokio::time::timeout(StdDuration::from_millis(10), start.wait())
+            .await
+            .expect("an early SSE client releases the scenario start");
+    }
+
+    #[tokio::test]
+    async fn scenario_start_can_skip_client_wait() {
+        let start = Arc::new(ScenarioStart::new(false));
+        tokio::time::timeout(StdDuration::from_millis(10), start.wait())
+            .await
+            .expect("immediate start does not wait for a client");
+        start.client_connected();
     }
 }
