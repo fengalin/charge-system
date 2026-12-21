@@ -300,7 +300,10 @@ refresh runs on SSE open, on the synthetic `resync` event (server-side lag),
 after plan apply/stop, session stop, CP actions — a latest-wins flag prevents
 the boot call from doubling with the one triggered by the SSE open. A metrics
 timeframe chip refreshes **only the sample window**
-(`RefreshScope::MetricsOnly`).
+(`RefreshScope::MetricsOnly`). Metric query bounds use the browser's current
+time rather than the last state snapshot timestamp, relying on NTP
+synchronization across devices. A timeframe change keeps its existing single
+metrics request and does not fetch state or start polling.
 
 **Steady state — event-driven.** SSE `metrics` appends one sample (sorted by
 `(ts, source)`) and re-syncs the plots when the metrics tab is active,
