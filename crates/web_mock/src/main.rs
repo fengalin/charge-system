@@ -55,7 +55,9 @@
 //! network too.
 //!
 //! `POST /api/cp/reboot` resets session state (BMS, plan, status).
-//! `POST /api/cp/set_meter_value_interval` changes the synthetic sample cadence.
+//! `POST /api/cp/set_metrics_config` selects the dense synthetic cadence.
+//! `POST /api/cp/reset_metrics_config` selects the sparse synthetic cadence.
+//! `POST /api/cp/get_configuration` logs the current synthetic cadence.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
@@ -90,6 +92,8 @@ use charge_system_web_model::{EventLogEntry, MAX_EVENTS, MAX_METRICS, ServerStat
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../static");
 const BROADCAST_CAPACITY: usize = 512;
+const DENSE_SAMPLE_INTERVAL_SECS: u64 = 150;
+const SPARSE_SAMPLE_INTERVAL_SECS: u64 = 4126;
 
 // ---------------------------------------------------------------------
 // Scenario selection
@@ -494,11 +498,6 @@ struct EventsQuery {
 }
 
 #[derive(Deserialize)]
-struct SetMeterValueSampleIntervalRequest {
-    interval: u16,
-}
-
-#[derive(Deserialize)]
 struct SetInitSoc {
     soc: f32,
 }
@@ -516,10 +515,9 @@ fn router(st: AppState) -> Router {
         .route("/api/plans/apply", post(apply_plan))
         .route("/api/plans/stop", post(stop_plan))
         .route("/api/session/stop", post(stop_session))
-        .route(
-            "/api/cp/set_meter_value_interval",
-            post(set_meter_value_interval),
-        )
+        .route("/api/cp/set_metrics_config", post(set_metrics_config))
+        .route("/api/cp/reset_metrics_config", post(reset_metrics_config))
+        .route("/api/cp/get_configuration", post(get_configuration))
         .route("/api/cp/reboot", post(cp_reboot))
         .route("/api/bms/init_soc", post(set_init_soc))
         .route("/api/stream", get(stream))
@@ -623,13 +621,24 @@ async fn stop_session(State(st): State<AppState>) -> Result<Json<serde_json::Val
     Ok(ok_json())
 }
 
-async fn set_meter_value_interval(
-    State(st): State<AppState>,
-    JsonBody(r): JsonBody<SetMeterValueSampleIntervalRequest>,
-) -> Json<serde_json::Value> {
-    info!(interval = r.interval, "set_meter_value_interval");
-    let mut w = st.world.lock().await;
-    w.sample_interval_secs = r.interval.max(1) as u64;
+async fn set_metrics_config(State(st): State<AppState>) -> Json<serde_json::Value> {
+    info!("set_metrics_config");
+    st.world.lock().await.sample_interval_secs = DENSE_SAMPLE_INTERVAL_SECS;
+    ok_json()
+}
+
+async fn reset_metrics_config(State(st): State<AppState>) -> Json<serde_json::Value> {
+    info!("reset_metrics_config");
+    st.world.lock().await.sample_interval_secs = SPARSE_SAMPLE_INTERVAL_SECS;
+    ok_json()
+}
+
+async fn get_configuration(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let w = st.world.lock().await;
+    info!(
+        sample_interval_secs = w.sample_interval_secs,
+        "get_configuration"
+    );
     ok_json()
 }
 

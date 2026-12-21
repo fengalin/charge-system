@@ -60,6 +60,8 @@ notification channel.
     power = CP draw + other loads, mains voltage = the supply voltage —
     so mains >= CP always (the mains counter feeds the CP; feeder drop on
     the ~12 m line). `idle` emits mains-only samples.
+  - Metrics config actions select dense (150 s) or sparse (4126 s) synthetic
+    sample cadences. Get configuration logs the current cadence.
   - Scenarios: `loop` (default), `idle`, `error`, `deadline`, `disconnected`.
     CLI: `cargo run -- [port] [--scenario <name>] [--no-wait]`.
     The first SSE client starts the scenario, which keeps running across
@@ -75,7 +77,8 @@ notification channel.
   (`ServeDir::new("static")`). Endpoints: `GET /api/state`, `GET
   /api/metrics?from&to`, `GET /api/events?from`, `POST /api/plans/apply`,
   `POST /api/plans/stop`, `POST /api/session/stop`, `POST
-  /api/cp/set_meter_value_interval`, `POST /api/bms/init_soc`, `POST
+  /api/cp/set_metrics_config`, `POST /api/cp/reset_metrics_config`, `POST
+  /api/cp/get_configuration`, `POST /api/bms/init_soc`, `POST
   /api/cp/reboot`, `GET /api/stream`. SSE emits the raw `Notification`s under
   their `name()` (`bms_update`, `status`, `connection`, `metrics`,
   `charging_plan`); each connection subscribes to the shared notification
