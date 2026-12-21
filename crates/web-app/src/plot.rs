@@ -36,18 +36,32 @@ use super::state;
 
 /// Downsample cap, same as the old Chart.js config.
 const MAX_POINTS: usize = 700;
-/// Number of x ticks (Chart.js `maxTicksLimit: 6`).
-const TICKS: i32 = 6;
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
 /// Windows wider than this show weekday info on the x axis (the short
-/// weekday at 0:00) instead of `HH:MM` everywhere.
-const DAY_MS: i64 = 86_400_000;
+/// weekday at local 0:00) instead of `HH:MM` everywhere.
+const DAY_MS: i64 = 24 * HOUR_MS;
 /// Pointer within this many css px of a sample's x snaps the crosshair to it.
 const SNAP_PX: f64 = 18.0;
 /// Horizontal touch travel (css px) beyond which the chart lets the gesture
 /// go (it is the tab-switch swipe, handled in `ui`).
 const TOUCH_SWIPE_PX: f64 = 16.0;
-/// X-axis slack added at both ends of the window (ms).
-const X_SLACK_MS: i64 = 60_000;
+const X_TICK_TARGET: i64 = 5;
+const X_TICK_STEPS_MS: &[i64] = &[
+    MINUTE_MS,
+    2 * MINUTE_MS,
+    5 * MINUTE_MS,
+    10 * MINUTE_MS,
+    15 * MINUTE_MS,
+    30 * MINUTE_MS,
+    HOUR_MS,
+    2 * HOUR_MS,
+    6 * HOUR_MS,
+    12 * HOUR_MS,
+    DAY_MS,
+    2 * DAY_MS,
+    7 * DAY_MS,
+];
 /// Minimum span-gap threshold (ms). The effective threshold is adaptive —
 /// see `gap_threshold_ms` — so uniformly sparse data still draws a line
 /// while true outages break it.
@@ -938,6 +952,11 @@ fn y_range(data_min: f64, data_max: f64) -> (f64, f64) {
     (ymin, ymax)
 }
 
+/// Preserves the one-hour scale's relative padding at other window sizes.
+fn x_slack_ms(window: i64) -> i64 {
+    window / 60
+}
+
 /// Map a timestamp to css-px x within the plot area (shared by `draw` and
 /// the pointer scrub).
 fn x_of_t(plot_l: f64, plot_r: f64, xmin: i64, xmax: i64, t: i64) -> f64 {
@@ -945,6 +964,40 @@ fn x_of_t(plot_l: f64, plot_r: f64, xmin: i64, xmax: i64, t: i64) -> f64 {
         return plot_l;
     }
     plot_l + (t as f64 - xmin as f64) / (xmax - xmin) as f64 * (plot_r - plot_l)
+}
+
+/// Chooses a rounded time step targeting about six ticks.
+fn x_tick_step(span: i64) -> i64 {
+    let raw = span / X_TICK_TARGET;
+    X_TICK_STEPS_MS
+        .iter()
+        .copied()
+        .min_by_key(|step| (*step - raw).abs())
+        .expect("time steps are non-empty")
+}
+
+/// Returns evenly spaced wall-clock ticks inside the inclusive range.
+///
+/// `offset_ms` is the local UTC offset at `xmin`. Keeping it fixed preserves
+/// uniform spacing across the rendered range.
+fn x_ticks(xmin: i64, xmax: i64, offset_ms: i64) -> Vec<i64> {
+    let step = x_tick_step(xmax - xmin);
+    let shifted = xmin + offset_ms;
+    let mut first = shifted.div_euclid(step) * step;
+    if first < shifted {
+        first += step;
+    }
+    first -= offset_ms;
+
+    let mut ticks = Vec::new();
+    for i in 0.. {
+        let t = first + i * step;
+        if t > xmax {
+            break;
+        }
+        ticks.push(t);
+    }
+    ticks
 }
 
 /// Target number of y ticks across the data range (nice steps yield 3–7).
@@ -1068,8 +1121,9 @@ fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
         .map(|p| p.0)
         .max()
         .expect("non-empty series");
-    let xmin = x0 - X_SLACK_MS;
-    let xmax = x1 + X_SLACK_MS;
+    let slack = x_slack_ms(window);
+    let xmin = x0 - slack;
+    let xmax = x1 + slack;
 
     // Y range across all visible series (one shared axis).
     let mut data_min = f64::INFINITY;
@@ -1119,19 +1173,16 @@ fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
         let _ = ctx.fill_text(&tick_label(v, decimals), plot_l - 5.0, y);
     }
 
-    let day_start = (xmin / DAY_MS) * DAY_MS;
-    for i in 0..TICKS {
-        let t = xmin as f64 + (xmax - xmin) as f64 * i as f64 / (TICKS - 1) as f64;
-        let x = x_of_t(plot_l, plot_r, xmin, xmax, t as i64);
+    let offset_ms = state::utc_offset_minutes(xmin) * MINUTE_MS;
+    for t in x_ticks(xmin, xmax, offset_ms) {
+        let x = x_of_t(plot_l, plot_r, xmin, xmax, t);
         ctx.set_stroke_style_str("rgba(139,152,165,0.15)");
         ctx.begin_path();
         ctx.move_to(x, plot_t);
         ctx.line_to(x, plot_b);
         ctx.stroke();
-        let label = if window <= DAY_MS {
-            state::fmt_chart_time(t as i64, false)
-        } else if t as i64 >= day_start && (t as i64 - day_start) < X_SLACK_MS {
-            state::fmt_chart_time(t as i64, true)
+        let label = if window <= DAY_MS || (t + offset_ms).rem_euclid(DAY_MS) == 0 {
+            state::fmt_chart_time(t, window > DAY_MS)
         } else {
             String::new()
         };
@@ -1368,6 +1419,81 @@ mod tests {
     }
 
     #[test]
+    fn x_slack_scales_with_the_selected_window() {
+        assert_eq!(x_slack_ms(10 * MINUTE_MS), 10_000);
+        assert_eq!(x_slack_ms(HOUR_MS), MINUTE_MS);
+        assert_eq!(x_slack_ms(DAY_MS), 24 * MINUTE_MS);
+    }
+
+    #[test]
+    fn x_tick_step_uses_rounded_durations() {
+        assert_eq!(x_tick_step(197 * MINUTE_MS), 30 * MINUTE_MS);
+        assert_eq!(x_tick_step(DAY_MS), 6 * HOUR_MS);
+        assert_eq!(x_tick_step(10 * MINUTE_MS), 2 * MINUTE_MS);
+        assert_eq!(x_tick_step(7 * DAY_MS), DAY_MS);
+    }
+
+    #[test]
+    fn x_ticks_are_rounded_and_uniformly_spaced() {
+        let ticks = x_ticks(7 * MINUTE_MS, 197 * MINUTE_MS, 0);
+        assert_eq!(
+            ticks,
+            vec![
+                30 * MINUTE_MS,
+                60 * MINUTE_MS,
+                90 * MINUTE_MS,
+                120 * MINUTE_MS,
+                150 * MINUTE_MS,
+                180 * MINUTE_MS,
+            ]
+        );
+        assert!(
+            ticks
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == 30 * MINUTE_MS)
+        );
+    }
+
+    #[test]
+    fn x_ticks_align_to_local_midnight() {
+        let ticks = x_ticks(0, 7 * DAY_MS, HOUR_MS);
+        assert_eq!(ticks.first(), Some(&(DAY_MS - HOUR_MS)));
+        assert_eq!(ticks.last(), Some(&(7 * DAY_MS - HOUR_MS)));
+        assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] == DAY_MS));
+        assert!(ticks.iter().all(|t| (t + HOUR_MS).rem_euclid(DAY_MS) == 0));
+    }
+
+    #[test]
+    fn x_ticks_cover_short_ranges() {
+        assert_eq!(
+            x_ticks(MINUTE_MS / 2, MINUTE_MS + MINUTE_MS / 2, 0),
+            vec![MINUTE_MS]
+        );
+    }
+
+    #[test]
+    fn x_ticks_stay_inside_varied_ranges() {
+        for span in [
+            MINUTE_MS,
+            10 * MINUTE_MS,
+            197 * MINUTE_MS,
+            DAY_MS,
+            7 * DAY_MS,
+        ] {
+            for offset in [0, HOUR_MS, -7 * MINUTE_MS] {
+                let ticks = x_ticks(0, span, offset);
+                assert!(!ticks.is_empty(), "span={span}, offset={offset}");
+                assert!(
+                    ticks.iter().all(|t| *t >= 0 && *t <= span),
+                    "span={span}, offset={offset}, ticks={ticks:?}"
+                );
+                let step = x_tick_step(span);
+                assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] == step));
+            }
+        }
+    }
+
+    #[test]
     fn nice_step_picks_1_2_5_steps_with_exact_precision() {
         let check = |span: f64, min_step: f64, want_step: f64, want_decimals: usize| {
             let (step, decimals) = nice_step(span, Y_TICK_TARGET, min_step);
@@ -1597,6 +1723,7 @@ mod tests {
             // All keys count as user-toggled so auto_enable leaves the flags
             // exactly as set here.
             s.user_toggled = state::METRIC_KEYS.to_vec();
+            s.window = 10 * MINUTE_MS;
             s.metrics = (0..20).map(sample).collect();
         });
         sync();
@@ -1604,12 +1731,36 @@ mod tests {
             let mut keys = charts.keys().map(String::as_str).collect::<Vec<_>>();
             keys.sort_unstable();
             assert_eq!(keys, vec!["power", "temp"]);
+            let power = charts.get("power").expect("power chart");
+            assert_eq!(power.xmin, -10_000);
+            assert_eq!(power.xmax, 19 + 10_000);
+            assert!(x_of_t(power.plot_l, power.plot_r, power.xmin, power.xmax, 0) > power.plot_l);
             for c in charts.values() {
                 assert_eq!(
                     c.canvas.parent_element().map(|p| p.tag_name()),
                     Some("DIV".to_string())
                 );
             }
+        });
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn single_sample_x_scale_keeps_symmetric_slack() {
+        let _fixture = BrowserFixture::new();
+        state::with_state(|s| {
+            s.power = true;
+            s.energy = false;
+            s.voltage = false;
+            s.temp = false;
+            s.user_toggled = state::METRIC_KEYS.to_vec();
+            s.window = DAY_MS;
+            s.metrics = vec![sample(42)];
+        });
+        sync();
+        with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            assert_eq!(power.xmin, 42 - 24 * MINUTE_MS);
+            assert_eq!(power.xmax, 42 + 24 * MINUTE_MS);
         });
     }
 }

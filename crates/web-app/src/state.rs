@@ -208,6 +208,11 @@ fn js_date(ms: i64) -> js_sys::Date {
     js_sys::Date::new(&js_sys::Number::from(ms as f64))
 }
 
+/// Returns positive offsets east of UTC and negative offsets west.
+pub fn utc_offset_minutes(ms: i64) -> i64 {
+    -(js_date(ms).get_timezone_offset() as i64)
+}
+
 fn date_opts(fields: &[(&str, &str)]) -> js_sys::Object {
     let o = js_sys::Object::new();
     for (k, v) in fields {
