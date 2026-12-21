@@ -448,12 +448,6 @@ impl OcppInterface {
                             key: "CS_URL".to_string(),
                             value: address,
                         }),
-                        Action::SetChargingProfile(
-                            schedule::SetChargingProfile::builder(
-                                schedule::ChargingSchedule::new_blocking_active(),
-                            )
-                            .build(),
-                        ),
                         Action::Reset(call::Reset {
                             reset_type: ResetType::Soft,
                         }),
