@@ -253,8 +253,12 @@ The hand-rolled plotter supports one or two metric sources per chart:
   only every ~hour while the EV is disconnected, or downsampled wide
   windows) still draws a line, true outages break it; samples isolated on
   both sides are drawn as dots so sparse data never renders blank.
-- Window tick formatting: windows up to 24 h use HH:MM; wider windows label
-  ticks near midnight with weekday + HH:MM; ~6 ticks.
+- The x scale pads the plotted data range at both ends by 1/60 of the selected
+  window (10 s for 10 min, 60 s for 1 h, 24 min for 24 h). Gridlines use evenly
+  spaced rounded wall-clock steps inside that range, with no forced endpoint
+  ticks. A fixed UTC offset from the range start keeps their spacing uniform.
+- Window tick formatting: windows up to 24 h label every tick with HH:MM.
+  Wider windows label local midnights with weekday + HH:MM.
 - y scale fully follows the plotted period's data range + headroom on both
   ends (`y_range`) — no zero pinning, no fixed ceiling — so variations stay
   visible at any power level. Only the degenerate expansion of a constant
