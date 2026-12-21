@@ -51,6 +51,11 @@ impl ClientState {
             self.last_rx_ts = Some(ts);
         }
     }
+
+    /// Returns metric query bounds ending at `now`.
+    pub fn metrics_query_bounds(&self, now: i64) -> (i64, i64) {
+        (now - self.window, now)
+    }
 }
 
 impl Default for ClientState {
@@ -469,6 +474,18 @@ mod tests {
         assert_eq!(s.tab, "status");
         assert!(s.metrics.is_empty());
         assert!(s.events.is_empty());
+    }
+
+    #[test]
+    fn metrics_query_bounds_end_at_current_time() {
+        let state = ClientState {
+            window: 6 * 3_600_000,
+            ..ClientState::default()
+        };
+        assert_eq!(
+            state.metrics_query_bounds(13 * 3_600_000),
+            (7 * 3_600_000, 13 * 3_600_000)
+        );
     }
 
     #[test]

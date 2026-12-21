@@ -70,11 +70,8 @@ pub(crate) fn refresh(scope: RefreshScope) {
 
         // 3. Metric values for the currently selected timeframe window.
         let (from, to) = state::with_state(|s| {
-            let anchor = s.server.as_ref().map(|srv| srv.ts.0).unwrap_or_else(now_ms);
-            (
-                state::to_iso_utc(anchor - s.window),
-                state::to_iso_utc(anchor),
-            )
+            let (from, to) = s.metrics_query_bounds(now_ms());
+            (state::to_iso_utc(from), state::to_iso_utc(to))
         });
         match api::get_metrics(&from, &to).await {
             Ok(metrics) => {
