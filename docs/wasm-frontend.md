@@ -104,8 +104,9 @@ These are the "type hops" and semantic changes the maintainer flagged.
    unix socket notification consumers:** the shared variant `NoLimit` is now
    `Unlimited` (the JSON wire
    string changed) and `Blocking` is a server-applied state.
-6. **Endpoints differ from the mockup**: `POST /api/cp/set_meter_value_interval`
-   (body `{ interval: u16 }`), `POST /api/cp/reboot` (no `cp/reset`). SSE event
+6. **Endpoints differ from the mockup**: `POST /api/cp/set_metrics_config`,
+   `POST /api/cp/reset_metrics_config`, `POST /api/cp/get_configuration`, and
+   `POST /api/cp/reboot` (no `cp/reset`). SSE event
    names: `bms_update`, `status`, `connection`, `metrics`,
    `charging_plan` (each a raw `Notification`; + synthetic `resync` on lag).
    The `status` event payload is the `ChargeStatus` itself (the webapp's
