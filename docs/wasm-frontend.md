@@ -251,8 +251,10 @@ The hand-rolled plotter supports one or two metric sources per chart:
   a time jump larger than `max(3 min, 3× the median rendered spacing)`
   breaks the line (move_to) — uniformly sparse data (e.g. the CP reporting
   only every ~hour while the EV is disconnected, or downsampled wide
-  windows) still draws a line, true outages break it; samples isolated on
-  both sides are drawn as dots so sparse data never renders blank.
+  windows) still draws a line, true outages break it. Regular dots appear only
+  at both endpoints of rendered-sample intervals larger than 10% of the
+  selected window. Samples isolated on both sides also get a dot so sparse
+  data never renders blank. All dots have a 2 px radius.
 - The x scale pads the plotted data range at both ends by 1/60 of the selected
   window (10 s for 10 min, 60 s for 1 h, 24 min for 24 h). Gridlines use evenly
   spaced rounded wall-clock steps inside that range, with no forced endpoint

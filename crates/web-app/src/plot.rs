@@ -13,14 +13,15 @@
 //! (each source is downsampled separately — bucketing the mixed buffer would
 //! average CP and mains values into fiction), adaptive spanGaps (the
 //! gap threshold scales with the cadence — uniformly sparse data still
-//! draws a line, true outages break it — and samples isolated on both
-//! sides get a dot, so sparse data never renders blank), fixed per-series
-//! colors, y scale following the plotted period's data range (headroom on
-//! both ends — no zero pinning, no fixed ceiling) with nice 1/2/5 tick
-//! steps and matching label precision. Redraws are event-driven (SSE
-//! sample, tab switch,
-//! window resize — there is no periodic tick); canvas backing stores are
-//! scaled by `devicePixelRatio` for crisp lines.
+//! draws a line, true outages break it), small dots at both ends of
+//! intervals larger than one tenth of the selected window and at samples
+//! isolated on both sides so sparse data never renders blank, fixed
+//! per-series colors, y scale following the plotted
+//! period's data range (headroom on both ends — no zero pinning, no fixed
+//! ceiling) with nice 1/2/5 tick steps and matching label precision. Redraws
+//! are event-driven (SSE sample, tab switch, window resize — there is no
+//! periodic tick). Canvas backing stores are scaled by `devicePixelRatio`
+//! for crisp lines.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -66,6 +67,8 @@ const X_TICK_STEPS_MS: &[i64] = &[
 /// see `gap_threshold_ms` — so uniformly sparse data still draws a line
 /// while true outages break it.
 const SPAN_GAP_MS: i64 = 3 * 60_000;
+const DOT_GAP_WINDOW_DIVISOR: i64 = 10;
+const DOT_RADIUS: f64 = 2.0;
 /// Fractional y headroom added on both ends of the data range.
 const Y_HEADROOM: f64 = 0.08;
 
@@ -1245,15 +1248,20 @@ fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
         }
         ctx.stroke();
 
-        // Samples isolated on both sides get a dot: with sparse data — e.g.
-        // the CP reporting only every ~hour while the EV is disconnected —
-        // spanGaps alone would render nothing at all.
+        // Samples isolated on both sides also get a dot: with sparse data —
+        // e.g. the CP reporting only every ~hour while the EV is disconnected
+        // — spanGaps alone would render nothing at all.
+        let isolated = isolated_indices(points, gap_ms);
+        let sparse_dots = sparse_dot_indices(points, window);
         ctx.set_fill_style_str(ser.color);
-        for i in isolated_indices(points, gap_ms) {
-            let (t, v) = points[i];
-            ctx.begin_path();
-            let _ = ctx.arc(x_of(t), y_of(v), 3.0, 0.0, std::f64::consts::TAU);
-            ctx.fill();
+        for (i, &(t, v)) in points.iter().enumerate() {
+            let show_dot =
+                isolated.binary_search(&i).is_ok() || sparse_dots.binary_search(&i).is_ok();
+            if show_dot {
+                ctx.begin_path();
+                let _ = ctx.arc(x_of(t), y_of(v), DOT_RADIUS, 0.0, std::f64::consts::TAU);
+                ctx.fill();
+            }
         }
     }
 }
@@ -1280,6 +1288,18 @@ fn isolated_indices(points: &[(i64, f64)], gap_ms: i64) -> Vec<usize> {
             let prev_close = i > 0 && points[i].0 - points[i - 1].0 <= gap_ms;
             let next_close = i + 1 < points.len() && points[i + 1].0 - points[i].0 <= gap_ms;
             !prev_close && !next_close
+        })
+        .collect()
+}
+
+/// Returns both endpoints of intervals larger than `window / DOT_GAP_WINDOW_DIVISOR`.
+fn sparse_dot_indices(points: &[(i64, f64)], window: i64) -> Vec<usize> {
+    let gap_ms = window / DOT_GAP_WINDOW_DIVISOR;
+    (0..points.len())
+        .filter(|&i| {
+            let prev_large = i > 0 && points[i].0 - points[i - 1].0 > gap_ms;
+            let next_large = i + 1 < points.len() && points[i + 1].0 - points[i].0 > gap_ms;
+            prev_large || next_large
         })
         .collect()
 }
@@ -1413,9 +1433,25 @@ mod tests {
         let p = pts(&[150, 150, 7200, 7200, 150, 150]);
         assert_eq!(isolated_indices(&p, 450_000), vec![3]);
         // Around a single outage each sample keeps a close neighbour on one
-        // side: the line just breaks, no dots.
+        // side: the line just breaks, with no isolated-sample fallback dot.
         let q = pts(&[150, 150, 7200, 150, 150]);
         assert!(isolated_indices(&q, 450_000).is_empty());
+    }
+
+    #[test]
+    fn sparse_dot_indices_mark_large_interval_endpoints() {
+        let p = pts(&[150, 150, 7200, 150, 150]);
+        assert_eq!(sparse_dot_indices(&p, 2 * HOUR_MS), vec![2, 3]);
+        assert!(sparse_dot_indices(&p, DAY_MS).is_empty());
+        assert!(sparse_dot_indices(&pts(&[150; 10]), 2 * HOUR_MS).is_empty());
+        assert!(sparse_dot_indices(&pts(&[720]), 2 * HOUR_MS).is_empty());
+    }
+
+    #[test]
+    fn sparse_dot_indices_cover_consecutive_intervals_without_duplicates() {
+        let p = pts(&[7200, 7200, 7200]);
+        assert_eq!(sparse_dot_indices(&p, 2 * HOUR_MS), vec![0, 1, 2, 3]);
+        assert!(sparse_dot_indices(&pts(&[]), 2 * HOUR_MS).is_empty());
     }
 
     #[test]
