@@ -64,22 +64,23 @@ impl Evse {
                 this.last_known_stop_energy = Some(first_snapshot.energy);
 
                 match last_charging_sched_res {
-                    Ok(mut charging_schedule) => {
+                    Ok(charging_schedule) => {
                         if !charging_schedule.is_active() {
                             warn!("Last charging schedule is inactive => will use a blocking plan");
-                            charging_schedule = ChargingSchedule::new_blocking_active();
+                            this.charging_schedule = ChargingSchedule::new_blocking_active();
                             Database::get()
-                                .insert_charging_schedule(&mut charging_schedule)
+                                .insert_charging_schedule(&mut this.charging_schedule)
                                 .expect("persist Blocking Plan");
                         } else {
                             this.bms.target_soc = charging_schedule.plan.target_soc();
+                            this.charging_schedule = charging_schedule;
                         }
                     }
                     Err(err) => {
                         error!(%err, "Error retrieving last charging schedule => will use a blocking plan");
-                        let mut charging_schedule = ChargingSchedule::new_blocking_active();
+                        this.charging_schedule = ChargingSchedule::new_blocking_active();
                         Database::get()
-                            .insert_charging_schedule(&mut charging_schedule)
+                            .insert_charging_schedule(&mut this.charging_schedule)
                             .expect("persist Blocking Plan");
                     }
                 };
