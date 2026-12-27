@@ -388,12 +388,7 @@ impl ChargingSessionState {
         use ChargingSessionState::*;
         matches!(
             self,
-            SoCTargetReached
-                | SuspendedByEv
-                | StoppedByUser
-                | Reboot
-                | UnlockCommandFromServer
-                | Error(_)
+            StoppedByUser | Reboot | UnlockCommandFromServer | Error(_)
         )
     }
 }

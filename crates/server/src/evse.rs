@@ -668,8 +668,8 @@ impl Evse {
                 info!(tid = %cs.transaction_id(), % soc_progress, "## Stopping session");
 
                 cs.set_state(ChargingSessionState::SoCTargetReached);
-                self.command_queue
-                    .push_back(CommandToChargingPoint::StopTransaction);
+                self.charging_schedule = ChargingSchedule::new_blocking_active();
+                self.set_charging_schedule();
                 self.notif_state(ts, ChargingSessionState::SoCTargetReached.into());
             }
         }
