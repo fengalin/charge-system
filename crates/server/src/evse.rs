@@ -179,17 +179,17 @@ impl Evse {
             } else {
                 info!(plan = %self.charging_schedule.plan.kind(), "defined pending plan");
             }
-        }
 
-        use notification::ChargeStatus::*;
-        if matches!(
-            self.charge_status,
-            Preparing | Charging | SuspendedEvse | SuspendedEv
-        ) {
-            self.command_queue
-                .push_back(CommandToChargingPoint::SetChargingSchedule(
-                    self.charging_schedule.clone(),
-                ));
+            use notification::ChargeStatus::*;
+            if matches!(
+                self.charge_status,
+                Preparing | Charging | SuspendedEvse | SuspendedEv
+            ) {
+                self.command_queue
+                    .push_back(CommandToChargingPoint::SetChargingSchedule(
+                        self.charging_schedule.clone(),
+                    ));
+            }
         }
 
         self.notify_charging_plan(self.charging_schedule.get_applied_plan());
