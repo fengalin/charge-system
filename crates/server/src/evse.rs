@@ -1,13 +1,13 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ocpp_rs::v16::{call, enums::*};
 use tokio::sync::broadcast;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use std::collections::VecDeque;
 
 use charge_system_common_model::{
-    AppliedChargingPlan, Bms, ChargingPlan, DpmSelection, MeterValueSelection, Notification,
-    notification,
+    AppliedChargingPlan, Bms, ChargeStatus, ChargingPlan, DpmSelection, MeterValueSelection,
+    Notification, notification,
 };
 
 use crate::{
@@ -21,7 +21,6 @@ pub struct Evse {
     last_known_tid: i32,
     energy_tracker: EnergyTracker,
     last_known_stop_energy: Option<u64>,
-    meter_value_observer: MeterValueObserver,
     last_dpm: Option<DpmSelection>,
     command_queue: VecDeque<CommandToChargingPoint>,
     charge_status: notification::ChargeStatus,
@@ -37,7 +36,6 @@ impl Evse {
             last_known_tid: 0,
             last_known_stop_energy: None,
             energy_tracker: Default::default(),
-            meter_value_observer: Default::default(),
             last_dpm: None,
             command_queue: VecDeque::new(),
             charge_status: notification::ChargeStatus::Unknown,
@@ -525,17 +523,14 @@ impl Evse {
         self.last_known_stop_energy = Some(stop.meter_stop);
     }
 
-    pub fn have_charge_point_meter_values(
-        &mut self,
-        mut mv: MeterValueSelection,
-        tid: Option<i32>,
-    ) {
-        self.meter_value_observer.consolidate(&mut mv);
-
-        if self.meter_value_observer.pertinent_to_user(&mv) {
+    pub fn have_charge_point_meter_values(&mut self, mv: MeterValueSelection, tid: Option<i32>) {
+        if matches!(
+            self.charge_status,
+            ChargeStatus::Charging | ChargeStatus::SuspendedEvse | ChargeStatus::SuspendedEv
+        ) {
             info!(%mv, ">> MeterValues");
         } else {
-            trace!(?mv, ">> MeterValues");
+            debug!(?mv, ">> MeterValues");
         }
 
         self.maybe_have_energy(&mv, tid);
