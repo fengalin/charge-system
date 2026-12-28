@@ -245,17 +245,29 @@ The hand-rolled plotter supports one or two metric sources per chart:
   taps are not a reliable toggle. A dedicated repeat-tap dismissal gesture is
   intentionally not implemented: distinguishing it from scrubs, swipes and
   scrolling would add gesture complexity and regression risk.
-- Downsample to ≤ 700 points **per source** (bucketed: mean of present
+- Downsample to a target of 700 points **per source** (bucketed: mean of present
   values, last `ts`; energy keeps last-in-bucket) — bucketing the mixed
-  buffer would average CP and mains values into fiction.
-- Linear **x = epoch-ms** axis (no date adapter), **adaptive spanGaps**:
-  a time jump larger than `max(3 min, 3× the median rendered spacing)`
-  breaks the line (move_to) — uniformly sparse data (e.g. the CP reporting
-  only every ~hour while the EV is disconnected, or downsampled wide
-  windows) still draws a line, true outages break it. Regular dots appear only
-  at both endpoints of rendered-sample intervals larger than 10% of the
-  selected window. Samples isolated on both sides also get a dot so sparse
-  data never renders blank. All dots have a 2 px radius.
+  buffer would average CP and mains values into fiction. The cap is soft when
+  preserving more than 700 disjoint spans would otherwise require merging
+  across a gap.
+- Linear **x = epoch-ms** axis (no date adapter), with **raw, per-source
+  adaptive span gaps**. Within each retained status regime, an interval breaks
+  the line when it exceeds `max(3 min, 3× the lower median of up to three
+  preceding intervals in that regime)`. The first interval in a regime sets
+  its baseline. Transitions into or out of `ChargeStatus::Available` force a
+  break and reset the trailing cadence, so the plugged-in 150 s cadence and
+  the disconnected 15 min/2 h cadences do not contaminate one another. Other
+  status changes do not reset cadence.
+- Gap decisions use raw samples before range filtering or downsampling.
+  Buckets, lines and area fills split at those gaps, and values are never
+  averaged across one. Regular dots appear at both endpoints of
+  rendered-sample intervals larger than 10% of the selected window. Samples
+  isolated on both sides also get a dot so sparse data never renders blank.
+  All dots have a 2 px radius.
+- Status history is best-effort: only retained events are available, and a
+  refresh replaces the local log from the server snapshot. If a transition is
+  no longer retained, gap detection falls back to trailing cadence and can
+  misclassify that regime change. No polling or additional requests are used.
 - The x scale pads the plotted data range at both ends by 1/60 of the selected
   window (10 s for 10 min, 60 s for 1 h, 24 min for 24 h). Gridlines use evenly
   spaced rounded wall-clock steps inside that range, with no forced endpoint
@@ -283,9 +295,10 @@ The hand-rolled plotter supports one or two metric sources per chart:
   range once. Drags starting outside plots keep their tab-switch behavior.
   Vertical touch movement still scrolls or cancels the gesture. The Live button
   resets to the latest state with one normal sync. All plots share one
-  transient range and sample snapshot, which is not persisted. Incoming metrics
-  still update state and status tiles, but cannot redraw the zoomed canvases or
-  replace `LAST_DS`. Cancelling a nested selection restores the previous zoom.
+  transient range and metric-plus-status snapshot, which is not persisted.
+  Incoming metrics and status events still update state and status tiles, but
+  cannot redraw the zoomed canvases or replace `LAST_DS`. Cancelling a nested
+  selection restores the previous zoom.
   Scale and tab actions clear zoom. The time-scale chip is unselected while
   zoomed and reselected when zoom clears. Metric toggles and legend chips cancel
   a pending selection but preserve an established zoom.

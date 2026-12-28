@@ -25,6 +25,7 @@ features = [
     "HtmlElement",
     "HtmlCanvasElement",
     "CanvasRenderingContext2d",
+    "ImageData",
     "EventSource",
     "Event",
     "MessageEvent",

@@ -9,38 +9,37 @@
 //! row), so a tap never has to guess which series was meant. The popup
 //! survives data redraws: it re-snaps and updates instead of being wiped.
 //!
-//! Linear epoch-ms x axis, per-series bucketed downsample to <= 700 points
+//! Linear epoch-ms x axis, per-series bucketed downsample targeting 700 points
 //! (each source is downsampled separately — bucketing the mixed buffer would
-//! average CP and mains values into fiction), adaptive spanGaps (the
-//! gap threshold scales with the cadence — uniformly sparse data still
-//! draws a line, true outages break it), small dots at both ends of
-//! intervals larger than one tenth of the selected window and at samples
-//! isolated on both sides so sparse data never renders blank, fixed
-//! per-series colors, y scale following the plotted
-//! period's data range (headroom on both ends — no zero pinning, no fixed
-//! ceiling) with nice 1/2/5 tick steps and matching label precision. Redraws
-//! are event-driven (SSE sample, tab switch, window resize — there is no
-//! periodic tick). Canvas backing stores are scaled by `devicePixelRatio`
-//! for crisp lines.
+//! average CP and mains values into fiction). Raw per-source cadence gaps are
+//! detected within retained `Available` status regimes, then preserved through
+//! downsampling, lines and area fills. Small dots mark both ends of intervals
+//! larger than one tenth of the selected window and samples isolated on both
+//! sides so sparse data never renders blank. Fixed per-series colors, y scale
+//! following the plotted period's data range (headroom on both ends — no zero
+//! pinning, no fixed ceiling) with nice 1/2/5 tick steps and matching label
+//! precision. Redraws are event-driven (SSE sample, tab switch, window resize —
+//! there is no periodic tick). Canvas backing stores are scaled by
+//! `devicePixelRatio` for crisp lines.
 //!
-//! A shared drag-to-zoom gesture covers every plot and reuses a frozen sample
-//! snapshot while SSE updates continue in the background. Reset restores the
-//! live view without a request. Drags starting outside plots retain horizontal
-//! tab swipes.
+//! A shared drag-to-zoom gesture covers every plot and reuses a frozen metric
+//! and status snapshot while SSE updates continue in the background. Reset
+//! restores the live view without a request. Drags starting outside plots
+//! retain horizontal tab swipes.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, MouseEvent, PointerEvent};
 
-use charge_system_common_model::{MetricSource, Metrics};
+use charge_system_common_model::{ChargeStatus, MetricSource, Metrics};
+use charge_system_web_model::EventLogEntry;
 
 use super::dom;
 use super::state;
 
-/// Downsample cap, same as the old Chart.js config.
+/// Downsample target per source, with gap preservation taking precedence.
 const MAX_POINTS: usize = 700;
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -67,10 +66,11 @@ const X_TICK_STEPS_MS: &[i64] = &[
     2 * DAY_MS,
     7 * DAY_MS,
 ];
-/// Minimum span-gap threshold (ms). The effective threshold is adaptive —
-/// see `gap_threshold_ms` — so uniformly sparse data still draws a line
-/// while true outages break it.
+/// Minimum cadence-gap threshold (ms).
+///
+/// The effective threshold also uses trailing intervals within the current status regime.
 const SPAN_GAP_MS: i64 = 3 * 60_000;
+const CADENCE_TRAIL_INTERVALS: usize = 3;
 const DOT_GAP_WINDOW_DIVISOR: i64 = 10;
 const DOT_RADIUS: f64 = 2.0;
 const ZOOM_MIN_SPAN_PX: f64 = 16.0;
@@ -212,6 +212,8 @@ pub const METRICS: &[MetricDef] = &[
 /// Downsampled `(ts, value)` points of every series, keyed by
 /// (metric key, source).
 type SeriesMap = HashMap<(String, MetricSource), Vec<(i64, f64)>>;
+type GapMap = HashMap<(String, MetricSource), Vec<bool>>;
+type RenderedSeries<'a> = (&'a SeriesDef, &'a [(i64, f64)], &'a [bool]);
 
 #[derive(Clone, Copy)]
 struct ChartScale {
@@ -233,17 +235,107 @@ struct Press {
     scale: ChartScale,
 }
 
+/// Metric samples and the status history needed to interpret their cadence.
+#[derive(Clone, Default)]
+struct SampleSnapshot {
+    metrics: Vec<Metrics>,
+    events: Vec<EventLogEntry>,
+}
+
+impl SampleSnapshot {
+    fn current() -> Self {
+        state::with_state(|s| Self {
+            metrics: s.metrics.clone(),
+            events: s.events.clone(),
+        })
+    }
+}
+
+/// Cadence regimes derived from transitions into or out of `Available`.
+struct StatusRegimes {
+    starts: Vec<(i64, u64)>,
+}
+
+impl StatusRegimes {
+    /// Builds regimes from newest-first retained status events.
+    ///
+    /// Reversing before the stable timestamp sort preserves arrival order for
+    /// equal timestamps.
+    fn new(events: &[EventLogEntry]) -> Self {
+        let mut events: Vec<&EventLogEntry> = events.iter().rev().collect();
+        events.sort_by_key(|event| event.ts.0);
+        let mut starts = Vec::new();
+        let mut previous = None;
+        for event in events {
+            if previous.is_some_and(|status: ChargeStatus| {
+                (status == ChargeStatus::Available) != (event.status == ChargeStatus::Available)
+            }) {
+                let regime = starts.len() as u64 + 1;
+                starts.push((event.ts.0, regime));
+            }
+            previous = Some(event.status);
+        }
+        Self { starts }
+    }
+
+    /// Returns the regime at `ts`, or zero before the first recorded boundary.
+    fn at(&self, ts: i64) -> u64 {
+        let index = self.starts.partition_point(|(start, _)| *start <= ts);
+        if index == 0 {
+            0
+        } else {
+            self.starts[index - 1].1
+        }
+    }
+
+    /// Marks intervals that start a new span.
+    ///
+    /// The first interval in a regime establishes its cadence baseline.
+    fn gap_flags(&self, points: &[(i64, f64)]) -> Vec<bool> {
+        let mut gaps = vec![false; points.len()];
+        let mut trail = Vec::with_capacity(CADENCE_TRAIL_INTERVALS);
+        for i in 1..points.len() {
+            let regime = self.at(points[i].0);
+            if regime != self.at(points[i - 1].0) {
+                gaps[i] = true;
+                trail.clear();
+                continue;
+            }
+            let interval = points[i].0 - points[i - 1].0;
+            if let Some(threshold) = Self::trailing_threshold(&trail) {
+                gaps[i] = interval > threshold;
+            }
+            trail.push(interval);
+            if trail.len() > CADENCE_TRAIL_INTERVALS {
+                trail.remove(0);
+            }
+        }
+        gaps
+    }
+
+    /// Returns the cadence threshold for a non-empty trailing history.
+    fn trailing_threshold(intervals: &[i64]) -> Option<i64> {
+        if intervals.is_empty() {
+            return None;
+        }
+        let mut sorted = intervals.to_vec();
+        sorted.sort_unstable();
+        let median = sorted[(sorted.len() - 1) / 2];
+        Some(SPAN_GAP_MS.max(3 * median))
+    }
+}
+
 struct Selection {
     pointer_id: i32,
     chart_key: String,
     start_x: f64,
     current_x: f64,
     scale: ChartScale,
-    samples: Vec<Metrics>,
+    snapshot: SampleSnapshot,
 }
 
 impl Selection {
-    fn new(chart_key: String, press: Press, current_x: f64, samples: Vec<Metrics>) -> Self {
+    fn new(chart_key: String, press: Press, current_x: f64, snapshot: SampleSnapshot) -> Self {
         let start_x = press.x.clamp(press.scale.plot_l, press.scale.plot_r);
         let current_x = current_x.clamp(press.scale.plot_l, press.scale.plot_r);
         Self {
@@ -252,7 +344,7 @@ impl Selection {
             start_x,
             current_x,
             scale: press.scale,
-            samples,
+            snapshot,
         }
     }
 
@@ -296,23 +388,23 @@ impl Selection {
     }
 
     fn render_base(&self) {
-        render_range(&self.samples, (self.scale.xmin, self.scale.xmax), false);
+        render_range(&self.snapshot, (self.scale.xmin, self.scale.xmax), false);
     }
 }
 
 struct Zoom {
     range: (i64, i64),
-    samples: Vec<Metrics>,
+    snapshot: SampleSnapshot,
 }
 
 impl Zoom {
     /// Creates a frozen view for `range`.
-    fn new(range: (i64, i64), samples: Vec<Metrics>) -> Self {
-        Self { range, samples }
+    fn new(range: (i64, i64), snapshot: SampleSnapshot) -> Self {
+        Self { range, snapshot }
     }
 
     fn render(&self, resize: bool) {
-        render_range(&self.samples, self.range, resize);
+        render_range(&self.snapshot, self.range, resize);
     }
 }
 
@@ -1003,27 +1095,26 @@ pub fn hide_all_tips() {
     });
 }
 
-/// Extract + downsample every series of `metrics` from the current sample
-/// buffer, keyed by (metric key, source). Each source is downsampled
-/// separately: bucketing the mixed buffer would average CP and mains
-/// values into fiction.
-fn extract_series(metrics: &[&MetricDef]) -> SeriesMap {
-    state::with_state(|s| extract_series_from(&s.metrics, metrics, None))
+/// Extracts series and their raw-cadence gap flags from the current buffers.
+///
+/// Each source is downsampled separately so bucketing never mixes CP and mains values.
+fn extract_series(metrics: &[&MetricDef]) -> (SeriesMap, GapMap) {
+    state::with_state(|s| extract_series_from(&s.metrics, &s.events, metrics, None))
 }
 
 fn extract_series_from(
     samples: &[Metrics],
+    events: &[EventLogEntry],
     metrics: &[&MetricDef],
     range: Option<(i64, i64)>,
-) -> SeriesMap {
+) -> (SeriesMap, GapMap) {
+    let regimes = StatusRegimes::new(events);
     let mut ds = HashMap::new();
+    let mut gap_map = HashMap::new();
     for m in metrics {
         for ser in m.series {
             let raw: Vec<(i64, f64)> = samples
                 .iter()
-                .filter(|sample| {
-                    range.is_none_or(|(from, to)| (from..=to).contains(&sample.ts().0))
-                })
                 .filter_map(|sample| {
                     state::metric_value_of(m.key, ser.source, sample).map(|v| (sample.ts().0, v))
                 })
@@ -1031,38 +1122,80 @@ fn extract_series_from(
             if raw.is_empty() {
                 continue;
             }
-            ds.insert(
-                (m.key.to_string(), ser.source),
-                downsample_pairs(&raw, MAX_POINTS, m.aggregate).into_owned(),
-            );
+            let flags = regimes.gap_flags(&raw);
+            let (points, flags): (Vec<(i64, f64)>, Vec<bool>) = raw
+                .into_iter()
+                .zip(flags)
+                .filter(|((ts, _), _)| range.is_none_or(|(from, to)| (from..=to).contains(ts)))
+                .unzip();
+            if points.is_empty() {
+                continue;
+            }
+            let (points, gaps) = downsample_with_gaps(&points, &flags, MAX_POINTS, m.aggregate);
+            let key = (m.key.to_string(), ser.source);
+            ds.insert(key.clone(), points);
+            gap_map.insert(key, gaps);
         }
     }
-    ds
+    (ds, gap_map)
 }
 
-/// Bucketed downsample of a `(ts, value)` series to <= `max` points: per
-/// bucket, the mean (`Aggregate::Average`) or the last value
-/// (`Aggregate::Last`, for cumulative counters like energy). Borrows when no
-/// bucketing is needed (no copy on the common path).
-fn downsample_pairs<'a>(
-    data: &'a [(i64, f64)],
+/// Downsamples contiguous spans without mixing values across gaps.
+///
+/// Uses `max` as a soft cap so every disjoint span remains representable.
+fn downsample_with_gaps(
+    data: &[(i64, f64)],
+    gap_before: &[bool],
     max: usize,
     agg: Aggregate,
-) -> Cow<'a, [(i64, f64)]> {
+) -> (Vec<(i64, f64)>, Vec<bool>) {
+    assert!(max > 0);
+    assert_eq!(data.len(), gap_before.len());
     if data.len() <= max {
-        return Cow::Borrowed(data);
+        return (data.to_vec(), gap_before.to_vec());
     }
-    let bucket = data.len().div_ceil(max);
-    let mut out = Vec::with_capacity(data.len() / bucket + 1);
-    for part in data.chunks(bucket) {
-        let last = *part.last().expect("chunk non-empty");
-        let v = match agg {
-            Aggregate::Last => last.1,
-            Aggregate::Average => part.iter().map(|p| p.1).sum::<f64>() / part.len() as f64,
-        };
-        out.push((last.0, v));
+
+    let mut low = 1;
+    let mut high = data.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if downsample_spans(data, gap_before, mid, agg).0.len() <= max {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
     }
-    Cow::Owned(out)
+    downsample_spans(data, gap_before, low, agg)
+}
+
+fn downsample_spans(
+    data: &[(i64, f64)],
+    gap_before: &[bool],
+    bucket: usize,
+    agg: Aggregate,
+) -> (Vec<(i64, f64)>, Vec<bool>) {
+    let mut points = Vec::new();
+    let mut gaps = Vec::new();
+    let mut start = 0;
+    for end in 1..=data.len() {
+        if end < data.len() && !gap_before[end] {
+            continue;
+        }
+        let span = &data[start..end];
+        for (index, chunk) in span.chunks(bucket).enumerate() {
+            let last = *chunk.last().expect("chunk non-empty");
+            let value = match agg {
+                Aggregate::Last => last.1,
+                Aggregate::Average => {
+                    chunk.iter().map(|point| point.1).sum::<f64>() / chunk.len() as f64
+                }
+            };
+            points.push((last.0, value));
+            gaps.push(index == 0 && gap_before[start]);
+        }
+        start = end;
+    }
+    (points, gaps)
 }
 
 /// Redraws every enabled chart from the current sample window.
@@ -1076,7 +1209,7 @@ pub fn sync() {
         .iter()
         .filter(|m| state::is_enabled(m.key))
         .collect();
-    let ds = extract_series(&enabled);
+    let (ds, gaps) = extract_series(&enabled);
     let window = state::with_state(|s| s.window);
     for m in &enabled {
         // No chart for a metric without any data point in the window.
@@ -1091,7 +1224,7 @@ pub fn sync() {
             let chart = charts
                 .entry(m.key.to_string())
                 .or_insert_with(|| Chart::new(m));
-            draw(chart, m, &ds, window, None);
+            draw(chart, m, &ds, &gaps, window, None);
         });
     }
     set_last_ds(ds, window);
@@ -1212,9 +1345,9 @@ fn begin_selection(key: &str, press: Press, current_x: f64) {
     if selection_active() {
         return;
     }
-    let samples = with_active_zoom_ref(|zoom| zoom.samples.clone())
-        .unwrap_or_else(|| state::with_state(|s| s.metrics.clone()));
-    let selection = Selection::new(key.to_string(), press, current_x, samples);
+    let snapshot =
+        with_active_zoom_ref(|zoom| zoom.snapshot.clone()).unwrap_or_else(SampleSnapshot::current);
+    let selection = Selection::new(key.to_string(), press, current_x, snapshot);
     with_zoom(|zoom| zoom.selection = Some(selection));
     let _ = with_selection_ref(Selection::render_base);
     Chart::hide_tip(key);
@@ -1229,7 +1362,7 @@ fn finish_selection(pointer_id: i32, apply: bool) {
             return None;
         }
         if apply && let Some(range) = selection.range() {
-            zoom.active = Some(Zoom::new(range, selection.samples));
+            zoom.active = Some(Zoom::new(range, selection.snapshot));
         }
         Some(())
     });
@@ -1245,12 +1378,13 @@ fn finish_selection(pointer_id: i32, apply: bool) {
     }
 }
 
-fn render_range(samples: &[Metrics], range: (i64, i64), resize: bool) {
+fn render_range(snapshot: &SampleSnapshot, range: (i64, i64), resize: bool) {
     let enabled: Vec<&MetricDef> = METRICS
         .iter()
         .filter(|m| state::is_enabled(m.key))
         .collect();
-    let ds = extract_series_from(samples, &enabled, Some(range));
+    let (ds, gaps) =
+        extract_series_from(&snapshot.metrics, &snapshot.events, &enabled, Some(range));
     let window = range.1 - range.0;
     for m in &enabled {
         with_charts(|charts| {
@@ -1260,7 +1394,7 @@ fn render_range(samples: &[Metrics], range: (i64, i64), resize: bool) {
             if resize {
                 chart.resize();
             }
-            draw(chart, m, &ds, window, Some(range));
+            draw(chart, m, &ds, &gaps, window, Some(range));
         });
     }
     set_last_ds(ds, window);
@@ -1286,13 +1420,13 @@ fn redraw_all() {
         .iter()
         .filter_map(|k| METRICS.iter().find(|m| m.key == k.as_str()))
         .collect();
-    let ds = extract_series(&metrics);
+    let (ds, gaps) = extract_series(&metrics);
     let window = state::with_state(|s| s.window);
     for m in &metrics {
         with_charts(|charts| {
             if let Some(chart) = charts.get_mut(m.key) {
                 chart.resize();
-                draw(chart, m, &ds, window, None);
+                draw(chart, m, &ds, &gaps, window, None);
             }
         });
     }
@@ -1473,6 +1607,7 @@ fn draw(
     chart: &mut Chart,
     m: &MetricDef,
     ds: &SeriesMap,
+    gaps: &GapMap,
     window: i64,
     fixed_range: Option<(i64, i64)>,
 ) {
@@ -1490,15 +1625,17 @@ fn draw(
     // popup the user is reading, not wipe it.
 
     // The visible series with data, in legend order.
-    let series: Vec<(&SeriesDef, &[(i64, f64)])> = m
+    let series: Vec<RenderedSeries<'_>> = m
         .series
         .iter()
         .filter(|ser| !chart.hidden_series.contains(&ser.source))
         .filter_map(|ser| {
-            ds.get(&(m.key.to_string(), ser.source))
-                .map(|points| (ser, points.as_slice()))
+            let key = (m.key.to_string(), ser.source);
+            let points = ds.get(&key)?;
+            let gap_before = gaps.get(&key).expect("gap flags for extracted series");
+            Some((ser, points.as_slice(), gap_before.as_slice()))
         })
-        .filter(|(_, points)| !points.is_empty())
+        .filter(|(_, points, _)| !points.is_empty())
         .collect();
     if series.is_empty() {
         return;
@@ -1507,13 +1644,13 @@ fn draw(
     // Use the frozen range when zoomed, otherwise the data range plus slack.
     let x0 = series
         .iter()
-        .filter_map(|(_, p)| p.first())
+        .filter_map(|(_, p, _)| p.first())
         .map(|p| p.0)
         .min()
         .expect("non-empty series");
     let x1 = series
         .iter()
-        .filter_map(|(_, p)| p.last())
+        .filter_map(|(_, p, _)| p.last())
         .map(|p| p.0)
         .max()
         .expect("non-empty series");
@@ -1525,7 +1662,7 @@ fn draw(
     // Y range across all visible series (one shared axis).
     let mut data_min = f64::INFINITY;
     let mut data_max = f64::NEG_INFINITY;
-    for (_, points) in &series {
+    for (_, points, _) in &series {
         for (_, y) in points.iter() {
             data_min = data_min.min(*y);
             data_max = data_max.max(*y);
@@ -1598,54 +1735,53 @@ fn draw(
     // fills of two overlapping series just muddy the chart.
     if series.len() == 1 {
         ctx.set_global_alpha(0.13);
-        for (ser, points) in &series {
-            let (Some(&(t0, v0)), Some(&(t1, _))) = (points.first(), points.last()) else {
-                continue;
-            };
-            let (sx, sy) = (x_of(t0), y_of(v0));
-            let ex = x_of(t1);
+        for (ser, points, gap_before) in &series {
             ctx.set_fill_style_str(ser.color);
-            ctx.begin_path();
-            ctx.move_to(sx, sy);
-            for (t, v) in &points[1..] {
-                ctx.line_to(x_of(*t), y_of(*v));
+            let mut start = 0;
+            for end in 1..=points.len() {
+                if end < points.len() && !gap_before[end] {
+                    continue;
+                }
+                let span = &points[start..end];
+                let (t0, v0) = span[0];
+                let (t1, _) = span[span.len() - 1];
+                let (sx, sy) = (x_of(t0), y_of(v0));
+                let ex = x_of(t1);
+                ctx.begin_path();
+                ctx.move_to(sx, sy);
+                for (t, v) in &span[1..] {
+                    ctx.line_to(x_of(*t), y_of(*v));
+                }
+                ctx.line_to(ex, plot_b);
+                ctx.line_to(sx, plot_b);
+                ctx.close_path();
+                ctx.fill();
+                start = end;
             }
-            ctx.line_to(ex, plot_b);
-            ctx.line_to(sx, plot_b);
-            ctx.close_path();
-            ctx.fill();
         }
         ctx.set_global_alpha(1.0);
     }
 
-    // One line per visible series. `points` holds only present values, so
-    // each run of consecutive timestamps is one span; a time jump larger
-    // than the adaptive gap threshold marks a span break (spanGaps).
+    // Raw gap flags survive downsampling, so each contiguous run of samples is one span.
     ctx.set_line_width(1.5);
     ctx.set_line_join("round");
-    for (ser, points) in &series {
-        let gap_ms = gap_threshold_ms(points);
+    for (ser, points, gap_before) in &series {
         ctx.set_stroke_style_str(ser.color);
         ctx.begin_path();
-        let mut prev_t: Option<i64> = None;
         for (i, (t, v)) in points.iter().enumerate() {
             let (x, y) = (x_of(*t), y_of(*v));
-            if i == 0 {
-                ctx.move_to(x, y);
-            } else if prev_t.is_some_and(|pt| *t - pt > gap_ms) {
-                // A large time gap means the metric was missing in between.
+            if i == 0 || gap_before[i] {
                 ctx.move_to(x, y);
             } else {
                 ctx.line_to(x, y);
             }
-            prev_t = Some(*t);
         }
         ctx.stroke();
 
         // Samples isolated on both sides also get a dot: with sparse data —
         // e.g. the CP reporting only every ~hour while the EV is disconnected
         // — spanGaps alone would render nothing at all.
-        let isolated = isolated_indices(points, gap_ms);
+        let isolated = isolated_indices(gap_before);
         let sparse_dots = sparse_dot_indices(points, window);
         ctx.set_fill_style_str(ser.color);
         for (i, &(t, v)) in points.iter().enumerate() {
@@ -1660,27 +1796,12 @@ fn draw(
     }
 }
 
-/// Adaptive span-gap threshold (ms) for a series: the fixed floor
-/// `SPAN_GAP_MS`, raised to 3× the median inter-sample spacing. Uniformly
-/// sparse data — downsampled wide windows, or a CP reporting only every
-/// ~hour while the EV is disconnected — still draws a line, while true
-/// outages (gaps large relative to the cadence) break it.
-fn gap_threshold_ms(points: &[(i64, f64)]) -> i64 {
-    if points.len() < 2 {
-        return SPAN_GAP_MS;
-    }
-    let mut spacings: Vec<i64> = points.windows(2).map(|w| w[1].0 - w[0].0).collect();
-    spacings.sort_unstable();
-    let median = spacings[(spacings.len() - 1) / 2]; // lower median
-    SPAN_GAP_MS.max(3 * median)
-}
-
-/// Indices of samples with no neighbour within `gap_ms` on either side.
-fn isolated_indices(points: &[(i64, f64)], gap_ms: i64) -> Vec<usize> {
-    (0..points.len())
+/// Returns indices of samples with a gap on both sides.
+fn isolated_indices(gap_before: &[bool]) -> Vec<usize> {
+    (0..gap_before.len())
         .filter(|&i| {
-            let prev_close = i > 0 && points[i].0 - points[i - 1].0 <= gap_ms;
-            let next_close = i + 1 < points.len() && points[i + 1].0 - points[i].0 <= gap_ms;
+            let prev_close = i > 0 && !gap_before[i];
+            let next_close = i + 1 < gap_before.len() && !gap_before[i + 1];
             !prev_close && !next_close
         })
         .collect()
@@ -1746,6 +1867,14 @@ mod tests {
             power: Some(5_000),
             voltage: Some(230),
             temperature: Some(25),
+        })
+    }
+
+    fn dpm_sample(t: i64) -> Metrics {
+        Metrics::DpmData(DpmSelection {
+            ts: Ts(t),
+            power: Some(6_000),
+            voltage: Some(230),
         })
     }
 
@@ -1821,7 +1950,8 @@ mod tests {
             y: 10.0,
             scale,
         };
-        let mut selection = Selection::new("power".to_string(), press, 80.0, Vec::new());
+        let mut selection =
+            Selection::new("power".to_string(), press, 80.0, SampleSnapshot::default());
         assert_eq!(selection.range(), Some((200, 800)));
         assert_eq!(selection.overlay(), (20.0, 60.0));
 
@@ -1839,7 +1969,7 @@ mod tests {
             },
             ..press
         };
-        let selection = Selection::new("power".to_string(), press, 80.0, Vec::new());
+        let selection = Selection::new("power".to_string(), press, 80.0, SampleSnapshot::default());
         assert_eq!(selection.range(), None);
     }
 
@@ -1852,68 +1982,204 @@ mod tests {
             sample(1_500),
             sample(2_000),
         ];
-        let ds = extract_series_from(&samples, &[metric("power")], Some((500, 1_500)));
+        let (ds, _) = extract_series_from(&samples, &[], &[metric("power")], Some((500, 1_500)));
         let points = &ds[&("power".to_string(), MetricSource::MeterValues)];
         assert_eq!(points.as_slice(), &[(500, 5.0), (1_000, 5.0), (1_500, 5.0)]);
     }
 
     #[test]
-    fn gap_threshold_keeps_floor_for_single_sample() {
-        assert_eq!(gap_threshold_ms(&pts(&[])), SPAN_GAP_MS);
-    }
-
-    #[test]
-    fn gap_threshold_scales_with_cadence() {
-        // Dense 150 s cadence: 3× median lifts the floor to 450 s.
-        assert_eq!(gap_threshold_ms(&pts(&[150; 10])), 450_000);
-        // Uniform ~hourly reporting (EV disconnected): the line connects.
-        assert_eq!(gap_threshold_ms(&pts(&[4126; 10])), 3 * 4_126_000);
-    }
-
-    #[test]
-    fn gap_threshold_covers_downsampled_wide_windows() {
-        // 2 min raw cadence downsampled ×2 on a wide window → 4 min rendered
-        // spacing: the old fixed 3 min threshold broke every segment.
-        let p = pts(&[240; 20]);
-        let t = gap_threshold_ms(&p);
-        assert!(
-            t >= 240_000,
-            "threshold {t} must cover the rendered spacing"
+    fn extract_series_uses_raw_history_before_filtering_the_range() {
+        let samples = vec![
+            sample(0),
+            sample(150_000),
+            sample(300_000),
+            sample(7_500_000),
+        ];
+        let (ds, gaps) = extract_series_from(
+            &samples,
+            &[],
+            &[metric("power")],
+            Some((300_000, 7_500_000)),
         );
-        assert!(isolated_indices(&p, t).is_empty());
+        let key = ("power".to_string(), MetricSource::MeterValues);
+        assert_eq!(ds[&key].as_slice(), &[(300_000, 5.0), (7_500_000, 5.0)]);
+        assert_eq!(gaps[&key], vec![false, true]);
     }
 
     #[test]
-    fn gap_threshold_stays_below_true_outages() {
-        // Dense cadence with one 2 h outage: the threshold must stay well
-        // below the outage so the line still breaks there.
-        let mut p = pts(&[150; 10]);
-        let last = p.last().unwrap().0;
-        p.push((last + 7_200_000, 1.0));
-        let t = gap_threshold_ms(&p);
-        assert!(
-            t < 7_200_000,
-            "threshold {t} should stay below the 2 h outage"
+    fn extract_series_estimates_each_source_cadence_independently() {
+        let samples = vec![
+            sample(0),
+            Metrics::DpmData(DpmSelection {
+                ts: Ts(0),
+                power: Some(6_000),
+                voltage: Some(230),
+            }),
+            sample(150_000),
+            sample(300_000),
+            Metrics::DpmData(DpmSelection {
+                ts: Ts(900_000),
+                power: Some(6_000),
+                voltage: Some(230),
+            }),
+            Metrics::DpmData(DpmSelection {
+                ts: Ts(1_800_000),
+                power: Some(6_000),
+                voltage: Some(230),
+            }),
+            Metrics::DpmData(DpmSelection {
+                ts: Ts(2_700_000),
+                power: Some(6_000),
+                voltage: Some(230),
+            }),
+            sample(7_500_000),
+        ];
+        let (ds, gaps) = extract_series_from(&samples, &[], &[metric("power")], None);
+        let cp = ("power".to_string(), MetricSource::MeterValues);
+        let dpm = ("power".to_string(), MetricSource::DpmData);
+        assert_eq!(ds[&cp].len(), 4);
+        assert_eq!(gaps[&cp], vec![false, false, false, true]);
+        assert_eq!(ds[&dpm].len(), 4);
+        assert_eq!(gaps[&dpm], vec![false; 4]);
+    }
+
+    #[test]
+    fn extract_series_resets_each_source_cadence_at_status_boundaries() {
+        let samples = vec![
+            sample(0),
+            dpm_sample(0),
+            sample(150_000),
+            sample(300_000),
+            dpm_sample(300_000),
+            sample(450_000),
+            sample(600_000),
+            dpm_sample(600_000),
+            sample(1_500_000),
+            sample(2_400_000),
+            dpm_sample(2_400_000),
+            dpm_sample(4_200_000),
+        ];
+        let events = vec![
+            event(600_000, ChargeStatus::Available),
+            event(0, ChargeStatus::Preparing),
+        ];
+        let (_, gaps) = extract_series_from(&samples, &events, &[metric("power")], None);
+        let cp = ("power".to_string(), MetricSource::MeterValues);
+        let dpm = ("power".to_string(), MetricSource::DpmData);
+        assert_eq!(
+            gaps[&cp],
+            vec![false, false, false, false, true, false, false]
+        );
+        assert_eq!(gaps[&dpm], vec![false, false, true, false, false]);
+    }
+
+    fn event(ts: i64, status: ChargeStatus) -> EventLogEntry {
+        EventLogEntry { ts: Ts(ts), status }
+    }
+
+    fn flags(spacings_s: &[i64], events: &[EventLogEntry]) -> Vec<bool> {
+        StatusRegimes::new(events).gap_flags(&pts(spacings_s))
+    }
+
+    #[test]
+    fn gap_flags_keep_uniform_cadences_connected() {
+        assert_eq!(flags(&[], &[]), vec![false]);
+        assert!(flags(&[150; 10], &[]).iter().all(|gap| !gap));
+        assert!(flags(&[4126; 10], &[]).iter().all(|gap| !gap));
+        assert!(flags(&[7200; 10], &[]).iter().all(|gap| !gap));
+    }
+
+    #[test]
+    fn gap_flags_adapt_to_a_new_cadence_from_trailing_intervals() {
+        assert_eq!(
+            flags(&[150, 150, 900, 900, 900], &[]),
+            vec![false, false, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn gap_flags_mark_a_true_outage() {
+        let gaps = flags(&[150, 150, 150, 7200, 150, 150], &[]);
+        assert!(!gaps[3]);
+        assert!(gaps[4]);
+        assert!(!gaps[5]);
+    }
+
+    #[test]
+    fn gap_flags_break_at_available_regime_transitions() {
+        let events = vec![
+            event(3_000_000, ChargeStatus::Preparing),
+            event(300_000, ChargeStatus::Available),
+            event(0, ChargeStatus::Preparing),
+        ];
+        let points = vec![
+            (0, 1.0),
+            (150_000, 1.0),
+            (300_000, 1.0),
+            (1_200_000, 1.0),
+            (2_100_000, 1.0),
+            (3_000_000, 1.0),
+        ];
+        assert_eq!(
+            StatusRegimes::new(&events).gap_flags(&points),
+            vec![false, false, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn gap_flags_ignore_repeated_and_connected_status_changes() {
+        let events = vec![
+            event(400_000, ChargeStatus::Charging),
+            event(300_000, ChargeStatus::Preparing),
+            event(200_000, ChargeStatus::Preparing),
+            event(100_000, ChargeStatus::Available),
+            event(0, ChargeStatus::Available),
+        ];
+        let regimes = StatusRegimes::new(&events);
+        assert_eq!(regimes.starts, vec![(200_000, 1)]);
+        assert_eq!(regimes.at(0), 0);
+        assert_eq!(regimes.at(100_000), 0);
+        assert_eq!(regimes.at(199_999), 0);
+        assert_eq!(regimes.at(200_000), 1);
+        assert_eq!(regimes.at(400_000), 1);
+    }
+
+    #[test]
+    fn gap_flags_use_the_latest_boundary_at_equal_timestamps() {
+        let events = vec![
+            event(100_000, ChargeStatus::Preparing),
+            event(100_000, ChargeStatus::Available),
+            event(0, ChargeStatus::Preparing),
+        ];
+        let regimes = StatusRegimes::new(&events);
+        assert_eq!(regimes.starts, vec![(100_000, 1), (100_000, 2)]);
+        assert_eq!(regimes.at(99_999), 0);
+        assert_eq!(regimes.at(100_000), 2);
+    }
+
+    #[test]
+    fn gap_flags_handle_truncated_event_history() {
+        let events = vec![event(100_000, ChargeStatus::Available)];
+        let regimes = StatusRegimes::new(&events);
+        assert!(regimes.starts.is_empty());
+        assert_eq!(regimes.at(0), 0);
+        assert_eq!(regimes.at(100_000), 0);
+        assert_eq!(
+            flags(&[150, 150, 900], &events),
+            vec![false, false, false, true]
         );
     }
 
     #[test]
     fn isolated_indices_mark_only_fully_isolated_samples() {
-        // Single sample: isolated (renders as a dot, not nothing).
-        assert_eq!(isolated_indices(&pts(&[]), SPAN_GAP_MS), vec![0]);
-        // Dense run: nothing isolated.
-        assert!(isolated_indices(&pts(&[150; 5]), 450_000).is_empty());
-        // Uniform sparse cadence under the adaptive threshold: connected.
-        let sparse = pts(&[4126; 5]);
-        let t = gap_threshold_ms(&sparse);
-        assert!(isolated_indices(&sparse, t).is_empty());
-        // Silence on both sides of one sample: only that sample is isolated.
-        let p = pts(&[150, 150, 7200, 7200, 150, 150]);
-        assert_eq!(isolated_indices(&p, 450_000), vec![3]);
-        // Around a single outage each sample keeps a close neighbour on one
-        // side: the line just breaks, with no isolated-sample fallback dot.
-        let q = pts(&[150, 150, 7200, 150, 150]);
-        assert!(isolated_indices(&q, 450_000).is_empty());
+        assert_eq!(isolated_indices(&[false]), vec![0]);
+        assert!(isolated_indices(&[false, false, false]).is_empty());
+        assert_eq!(
+            isolated_indices(&[false, false, false, true, true, false, false]),
+            vec![3]
+        );
+        assert!(isolated_indices(&[false, false, false, true, false, false]).is_empty());
+        assert!(isolated_indices(&[]).is_empty());
     }
 
     #[test]
@@ -2125,7 +2391,7 @@ mod tests {
     fn extract_series_downsamples_sources_independently() {
         let samples: Vec<Metrics> = (0..1_400)
             .flat_map(|i| {
-                let ts = Ts(i);
+                let ts = Ts(i * 150_000);
                 [
                     Metrics::MeterValues(MeterValueSelection {
                         ts,
@@ -2140,43 +2406,94 @@ mod tests {
                 ]
             })
             .collect();
-        let ds = extract_series_from(&samples, &[metric("power")], None);
+        let (ds, gaps) = extract_series_from(&samples, &[], &[metric("power")], None);
         for (source, expected) in [
             (MetricSource::MeterValues, 7.0),
             (MetricSource::DpmData, 7.72),
         ] {
-            let points = &ds[&("power".to_string(), source)];
+            let key = ("power".to_string(), source);
+            let points = &ds[&key];
             assert_eq!(points.len(), MAX_POINTS);
             assert!(
                 points
                     .iter()
                     .all(|(_, value)| (value - expected).abs() < 1e-9)
             );
+            assert!(gaps[&key].iter().all(|gap| !gap));
         }
     }
 
     #[test]
-    fn downsample_borrows_when_no_bucketing_is_needed() {
+    fn downsample_preserves_points_and_flags_without_bucketing() {
         let data = [(0, 1.0), (1, 2.0)];
-        match downsample_pairs(&data, MAX_POINTS, Aggregate::Average) {
-            Cow::Borrowed(b) => assert_eq!(b, &data[..]),
-            Cow::Owned(_) => panic!("expected a borrow"),
-        }
+        let gaps = [false, true];
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, MAX_POINTS, Aggregate::Average);
+        assert_eq!(points, data);
+        assert_eq!(out_gaps, gaps);
     }
 
     #[test]
     fn downsample_averages_each_bucket() {
         let data: Vec<(i64, f64)> = (0..10).map(|i| (i, i as f64)).collect();
-        // bucket = ceil(10/3) = 4 → chunks [0..4), [4..8), [8..10).
-        let out = downsample_pairs(&data, 3, Aggregate::Average).into_owned();
-        assert_eq!(out, vec![(3, 1.5), (7, 5.5), (9, 8.5)]);
+        let gaps = vec![false; data.len()];
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, 3, Aggregate::Average);
+        assert_eq!(points, vec![(3, 1.5), (7, 5.5), (9, 8.5)]);
+        assert_eq!(out_gaps, vec![false; 3]);
     }
 
     #[test]
     fn downsample_last_keeps_the_bucket_last_value() {
         let data: Vec<(i64, f64)> = (0..10).map(|i| (i, i as f64)).collect();
-        let out = downsample_pairs(&data, 3, Aggregate::Last).into_owned();
-        assert_eq!(out, vec![(3, 3.0), (7, 7.0), (9, 9.0)]);
+        let gaps = vec![false; data.len()];
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, 3, Aggregate::Last);
+        assert_eq!(points, vec![(3, 3.0), (7, 7.0), (9, 9.0)]);
+        assert_eq!(out_gaps, vec![false; 3]);
+    }
+
+    #[test]
+    fn downsample_splits_buckets_at_gaps() {
+        let data: Vec<(i64, f64)> = (0..11).map(|i| (i, i as f64)).collect();
+        let mut gaps = vec![false; data.len()];
+        gaps[5] = true;
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, 3, Aggregate::Average);
+        assert_eq!(points, vec![(4, 2.0), (9, 7.0), (10, 10.0)]);
+        assert_eq!(out_gaps, vec![false, true, false]);
+    }
+
+    #[test]
+    fn downsample_never_averages_across_gaps() {
+        let data: Vec<(i64, f64)> = (0..11).map(|i| (i, i as f64)).collect();
+        let mut gaps = vec![false; data.len()];
+        gaps[5] = true;
+        let (points, out_gaps) = downsample_spans(&data, &gaps, 4, Aggregate::Average);
+        assert_eq!(points, vec![(3, 1.5), (4, 4.0), (8, 6.5), (10, 9.5)]);
+        assert_eq!(out_gaps, vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn downsample_last_never_crosses_gaps() {
+        let data: Vec<(i64, f64)> = (0..11).map(|i| (i, i as f64)).collect();
+        let mut gaps = vec![false; data.len()];
+        gaps[5] = true;
+        let (points, out_gaps) = downsample_spans(&data, &gaps, 4, Aggregate::Last);
+        assert_eq!(points, vec![(3, 3.0), (4, 4.0), (8, 8.0), (10, 10.0)]);
+        assert_eq!(out_gaps, vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn downsample_preserves_more_spans_than_the_soft_cap() {
+        let data: Vec<(i64, f64)> = (0..5).map(|i| (i, i as f64)).collect();
+        let gaps = [false, true, true, true, true];
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, 2, Aggregate::Last);
+        assert_eq!(points.len(), 5);
+        assert_eq!(out_gaps, gaps);
+
+        let data: Vec<(i64, f64)> = (0..=MAX_POINTS).map(|i| (i as i64, i as f64)).collect();
+        let mut gaps = vec![true; data.len()];
+        gaps[0] = false;
+        let (points, out_gaps) = downsample_with_gaps(&data, &gaps, MAX_POINTS, Aggregate::Last);
+        assert_eq!(points.len(), MAX_POINTS + 1);
+        assert_eq!(out_gaps, gaps);
     }
 
     /// Regression: the scrub popup is a `div`, not a canvas. Creating it as an
@@ -2256,6 +2573,64 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn canvas_preserves_gap_spans_and_isolated_dots() {
+        let _fixture = BrowserFixture::new();
+        let mut chart = Chart::new(metric("temp"));
+        chart.dpr = 1.0;
+        chart.css_w = 400.0;
+        chart.css_h = 200.0;
+        chart.size_canvas();
+
+        let key = ("temp".to_string(), MetricSource::MeterValues);
+        let mut ds = SeriesMap::new();
+        ds.insert(
+            key.clone(),
+            vec![(0, 10.0), (100, 20.0), (200, 10.0), (300, 20.0)],
+        );
+        let render = |chart: &mut Chart, flags: &[bool]| {
+            let mut gaps = GapMap::new();
+            gaps.insert(key.clone(), flags.to_vec());
+            draw(chart, metric("temp"), &ds, &gaps, DAY_MS, Some((0, 300)));
+        };
+        let pixel = |chart: &Chart, x: f64, y: f64| {
+            let image = chart
+                .ctx()
+                .expect("canvas context")
+                .get_image_data(x.round(), y.round(), 1.0, 1.0)
+                .expect("canvas pixel");
+            let data = image.data();
+            [data[0], data[1], data[2], data[3]]
+        };
+
+        render(&mut chart, &[false; 4]);
+        let (plot_l, plot_r, plot_t, plot_b) =
+            (chart.plot_l, chart.plot_r, chart.plot_t, chart.plot_b);
+        let (xmin, xmax, ymin, ymax) = (chart.xmin, chart.xmax, chart.ymin, chart.ymax);
+        let x_of = |t| x_of_t(plot_l, plot_r, xmin, xmax, t);
+        let y_of = |v| plot_t + (ymax - v) / (ymax - ymin) * (plot_b - plot_t);
+        let line_x = x_of(150);
+        let line_y = y_of(15.0);
+        let fill_y = plot_b - 4.0;
+        let dot_x = x_of(200);
+        let dot_y = y_of(10.0) - 1.5;
+        let connected_line = pixel(&chart, line_x, line_y);
+        let connected_fill = pixel(&chart, line_x, fill_y);
+
+        render(&mut chart, &[false, false, true, true]);
+        let broken_line = pixel(&chart, line_x, line_y);
+        let broken_fill = pixel(&chart, line_x, fill_y);
+        let isolated_dot = pixel(&chart, dot_x, dot_y);
+        assert_ne!(connected_line, broken_line);
+        assert_eq!(broken_line[3], 0);
+        assert!(connected_fill[3] > 0);
+        assert_eq!(broken_fill[3], 0);
+
+        render(&mut chart, &[false, false, true, false]);
+        let connected_dot = pixel(&chart, dot_x, dot_y);
+        assert!(isolated_dot[3] > connected_dot[3]);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
@@ -2353,6 +2728,7 @@ mod tests {
             s.temp = false;
             s.user_toggled = state::METRIC_KEYS.to_vec();
             s.window = 10 * MINUTE_MS;
+            s.events = vec![event(0, ChargeStatus::Preparing)];
             s.metrics = (0..20)
                 .flat_map(|t| {
                     [
@@ -2375,8 +2751,8 @@ mod tests {
             t_of_x(scale.plot_l, scale.plot_r, scale.xmin, scale.xmax, from_x),
             t_of_x(scale.plot_l, scale.plot_r, scale.xmin, scale.xmax, to_x),
         );
-        let samples = state::with_state(|s| s.metrics.clone());
-        with_zoom(|zoom| zoom.active = Some(Zoom::new(range, samples)));
+        let snapshot = SampleSnapshot::current();
+        with_zoom(|zoom| zoom.active = Some(Zoom::new(range, snapshot)));
         render_zoom(false);
 
         let chart_range = || {
@@ -2389,11 +2765,34 @@ mod tests {
             with_charts_ref(|charts| charts.get("power").expect("power chart").canvas.clone());
         let zoom_range = chart_range();
         let snapshot = || {
-            with_active_zoom_ref(|zoom| (zoom.samples.as_ptr(), zoom.samples.len()))
-                .expect("samples")
+            with_active_zoom_ref(|zoom| {
+                (
+                    zoom.snapshot.metrics.as_ptr(),
+                    zoom.snapshot.metrics.len(),
+                    zoom.snapshot.events.as_ptr(),
+                    zoom.snapshot.events.len(),
+                )
+            })
+            .expect("snapshot")
         };
         let frozen_snapshot = snapshot();
+        let frozen_events = with_active_zoom_ref(|zoom| zoom.snapshot.events.clone())
+            .expect("frozen status events");
         let original = canvas.to_data_url().expect("canvas data");
+
+        state::push_metric(Metrics::MeterValues(MeterValueSelection {
+            ts: Ts(15),
+            power: Some(9_000),
+            ..Default::default()
+        }));
+        state::push_event_local(event(15, ChargeStatus::Available));
+        render_zoom(false);
+        assert_eq!(canvas.to_data_url().expect("canvas data"), original);
+        assert_eq!(snapshot(), frozen_snapshot);
+        assert_eq!(
+            with_active_zoom_ref(|zoom| zoom.snapshot.events.clone()),
+            Some(frozen_events)
+        );
 
         let items = legend_items();
         items[0].unchecked_ref::<web_sys::HtmlElement>().click();
