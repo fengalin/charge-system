@@ -230,6 +230,9 @@ main { padding: 16px; padding-bottom: 32px; touch-action: pan-y; }
 
 .controls { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
 .seg { display: flex; flex-wrap: wrap; gap: 6px; }
+.zoom-controls { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 6px; }
+.zoom-controls .seg { flex: 1; }
+.zoom-controls .btn { flex: none; }
 
 .btn {
   min-height: 44px;
@@ -365,6 +368,7 @@ main { padding: 16px; padding-bottom: 32px; touch-action: pan-y; }
 .chart-legend-item.clickable { cursor: pointer; user-select: none; }
 .chart-legend-item.off { opacity: 0.35; }
 .chart-legend .dot, .chart-tip .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.chart-zoom-selection { position: absolute; z-index: 3; pointer-events: none; background: rgba(76, 195, 138, 0.14); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); }
 .chart-xhair { position: absolute; width: 1px; background: rgba(139, 152, 165, 0.55); pointer-events: none; z-index: 4; }
 
 .log-entry {

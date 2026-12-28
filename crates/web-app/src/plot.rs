@@ -22,6 +22,11 @@
 //! are event-driven (SSE sample, tab switch, window resize — there is no
 //! periodic tick). Canvas backing stores are scaled by `devicePixelRatio`
 //! for crisp lines.
+//!
+//! A shared drag-to-zoom gesture covers every plot and reuses a frozen sample
+//! snapshot while SSE updates continue in the background. Reset restores the
+//! live view without a request. Drags starting outside plots retain horizontal
+//! tab swipes.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -44,9 +49,8 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 /// Pointer within this many css px of a sample's x snaps the crosshair to it.
 const SNAP_PX: f64 = 18.0;
-/// Horizontal touch travel (css px) beyond which the chart lets the gesture
-/// go (it is the tab-switch swipe, handled in `ui`).
-const TOUCH_SWIPE_PX: f64 = 16.0;
+/// Touch-down within this many CSS px of the pinned crosshair keeps its tooltip.
+const TOUCH_PIN_SLOP_PX: f64 = 16.0;
 const X_TICK_TARGET: i64 = 5;
 const X_TICK_STEPS_MS: &[i64] = &[
     MINUTE_MS,
@@ -69,6 +73,8 @@ const X_TICK_STEPS_MS: &[i64] = &[
 const SPAN_GAP_MS: i64 = 3 * 60_000;
 const DOT_GAP_WINDOW_DIVISOR: i64 = 10;
 const DOT_RADIUS: f64 = 2.0;
+const ZOOM_MIN_SPAN_PX: f64 = 16.0;
+const ZOOM_DOMINANCE: f64 = 1.5;
 /// Fractional y headroom added on both ends of the data range.
 const Y_HEADROOM: f64 = 0.08;
 
@@ -207,6 +213,115 @@ pub const METRICS: &[MetricDef] = &[
 /// (metric key, source).
 type SeriesMap = HashMap<(String, MetricSource), Vec<(i64, f64)>>;
 
+#[derive(Clone, Copy)]
+struct ChartScale {
+    xmin: i64,
+    xmax: i64,
+    plot_l: f64,
+    plot_r: f64,
+    plot_t: f64,
+    plot_b: f64,
+    overlay_x: f64,
+    overlay_y: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    id: i32,
+    x: f64,
+    y: f64,
+    scale: ChartScale,
+}
+
+struct Selection {
+    pointer_id: i32,
+    chart_key: String,
+    start_x: f64,
+    current_x: f64,
+    scale: ChartScale,
+    samples: Vec<Metrics>,
+}
+
+impl Selection {
+    fn new(chart_key: String, press: Press, current_x: f64, samples: Vec<Metrics>) -> Self {
+        let start_x = press.x.clamp(press.scale.plot_l, press.scale.plot_r);
+        let current_x = current_x.clamp(press.scale.plot_l, press.scale.plot_r);
+        Self {
+            pointer_id: press.id,
+            chart_key,
+            start_x,
+            current_x,
+            scale: press.scale,
+            samples,
+        }
+    }
+
+    fn set_position(&mut self, x: f64) {
+        self.current_x = x.clamp(self.scale.plot_l, self.scale.plot_r);
+    }
+
+    /// Returns the selected timestamp range.
+    ///
+    /// Returns `None` for a drag narrower than `ZOOM_MIN_SPAN_PX`, a degenerate
+    /// scale, or an empty range.
+    fn range(&self) -> Option<(i64, i64)> {
+        let left = self.start_x.min(self.current_x);
+        let right = self.start_x.max(self.current_x);
+        let degenerate =
+            self.scale.plot_r <= self.scale.plot_l || self.scale.xmax <= self.scale.xmin;
+        if right - left < ZOOM_MIN_SPAN_PX || degenerate {
+            return None;
+        }
+        let from = t_of_x(
+            self.scale.plot_l,
+            self.scale.plot_r,
+            self.scale.xmin,
+            self.scale.xmax,
+            left,
+        );
+        let to = t_of_x(
+            self.scale.plot_l,
+            self.scale.plot_r,
+            self.scale.xmin,
+            self.scale.xmax,
+            right,
+        );
+        (to > from).then_some((from, to))
+    }
+
+    fn overlay(&self) -> (f64, f64) {
+        let left = self.start_x.min(self.current_x);
+        let right = self.start_x.max(self.current_x);
+        (left, right - left)
+    }
+
+    fn render_base(&self) {
+        render_range(&self.samples, (self.scale.xmin, self.scale.xmax), false);
+    }
+}
+
+struct Zoom {
+    range: (i64, i64),
+    samples: Vec<Metrics>,
+}
+
+impl Zoom {
+    /// Creates a frozen view for `range`.
+    fn new(range: (i64, i64), samples: Vec<Metrics>) -> Self {
+        Self { range, samples }
+    }
+
+    fn render(&self, resize: bool) {
+        render_range(&self.samples, self.range, resize);
+    }
+}
+
+#[derive(Default)]
+struct ZoomState {
+    active: Option<Zoom>,
+    selection: Option<Selection>,
+}
+
 thread_local! {
     static CHARTS: RefCell<HashMap<String, Chart>> = RefCell::new(HashMap::new());
     /// The last per-series downsampled points + window computed by
@@ -214,6 +329,13 @@ thread_local! {
     /// `pointermove` and must not re-extract + re-downsample the samples
     /// every time). Keyed by (metric key, source).
     static LAST_DS: RefCell<Option<(SeriesMap, i64)>> = const { RefCell::new(None) };
+    /// The completed zoom and any pending span selection.
+    static ZOOM: RefCell<ZoomState> = const {
+        RefCell::new(ZoomState {
+            active: None,
+            selection: None,
+        })
+    };
 }
 
 fn with_charts<R>(f: impl FnOnce(&mut HashMap<String, Chart>) -> R) -> R {
@@ -222,6 +344,33 @@ fn with_charts<R>(f: impl FnOnce(&mut HashMap<String, Chart>) -> R) -> R {
 
 fn with_charts_ref<R>(f: impl FnOnce(&HashMap<String, Chart>) -> R) -> R {
     CHARTS.with(|c| f(&c.borrow()))
+}
+
+fn with_zoom<R>(f: impl FnOnce(&mut ZoomState) -> R) -> R {
+    ZOOM.with(|zoom| f(&mut zoom.borrow_mut()))
+}
+
+fn with_active_zoom_ref<R>(f: impl FnOnce(&Zoom) -> R) -> Option<R> {
+    ZOOM.with(|zoom| zoom.borrow().active.as_ref().map(f))
+}
+
+fn with_selection_ref<R>(f: impl FnOnce(&Selection) -> R) -> Option<R> {
+    ZOOM.with(|zoom| zoom.borrow().selection.as_ref().map(f))
+}
+
+fn zoom_active() -> bool {
+    ZOOM.with(|zoom| {
+        let zoom = zoom.borrow();
+        zoom.active.is_some() || zoom.selection.is_some()
+    })
+}
+
+fn has_active_zoom() -> bool {
+    ZOOM.with(|zoom| zoom.borrow().active.is_some())
+}
+
+fn selection_active() -> bool {
+    ZOOM.with(|zoom| zoom.borrow().selection.is_some())
 }
 
 /// Publish the downsampled series the charts were last drawn from.
@@ -259,10 +408,9 @@ struct Chart {
     tip_px: f64,
     /// Series the user hid through the legend (neither drawn nor in the tip).
     hidden_series: Vec<MetricSource>,
-    /// Pointer id of the touch currently held on this chart (`0` = none).
-    touch_id: i32,
-    /// clientX (css px, canvas-relative) of the touch `pointerdown`.
-    touch_x: f64,
+    /// Pointer press that started on this canvas, including its original scale.
+    press: Option<Press>,
+    zoom_overlay: HtmlElement,
 }
 
 /// The pointer event kinds the chart canvas listens to (replaces the old
@@ -322,8 +470,7 @@ impl Chart {
                                 }
                             }
                         });
-                        // Redraw with the new visibility (cheap: event-driven).
-                        sync();
+                        refresh_visibility();
                     }
                 });
             }
@@ -337,6 +484,9 @@ impl Chart {
         // (`chart-<key>`), so the canvas itself must carry it (not just the
         // wrapper).
         canvas.set_id(&format!("chart-{}", m.key));
+        let zoom_overlay: HtmlElement = dom::create("div").dyn_into().expect("zoom overlay div");
+        dom::add_class(&zoom_overlay, "chart-zoom-selection");
+        dom::add_class(&zoom_overlay, "hidden");
         let xhair: HtmlElement = dom::create("div").dyn_into().expect("xhair div");
         dom::add_class(&xhair, "chart-xhair");
         dom::add_class(&xhair, "hidden");
@@ -344,6 +494,9 @@ impl Chart {
         dom::add_class(&tip, "chart-tip");
         dom::add_class(&tip, "hidden");
         chart_box.append_child(&canvas).expect("append canvas");
+        chart_box
+            .append_child(&zoom_overlay)
+            .expect("append zoom overlay");
         chart_box.append_child(&xhair).expect("append xhair");
         chart_box.append_child(&tip).expect("append tip");
         header.append_child(&legend).expect("append legend");
@@ -369,10 +522,10 @@ impl Chart {
             ymax: 0.0,
             tip,
             xhair,
+            zoom_overlay,
             tip_px: -1.0,
             hidden_series: Vec::new(),
-            touch_id: 0,
-            touch_x: 0.0,
+            press: None,
         };
         chart.resize();
         chart.attach_pointer_events();
@@ -407,6 +560,19 @@ impl Chart {
         dom::set_style(c, "height", &format!("{:.0}px", self.css_h));
     }
 
+    fn scale(&self) -> ChartScale {
+        ChartScale {
+            xmin: self.xmin,
+            xmax: self.xmax,
+            plot_l: self.plot_l,
+            plot_r: self.plot_r,
+            plot_t: self.plot_t,
+            plot_b: self.plot_b,
+            overlay_x: self.overlay_x,
+            overlay_y: self.overlay_y,
+        }
+    }
+
     fn ctx(&self) -> Option<CanvasRenderingContext2d> {
         // A missing 2D context is `None` — do not cast an empty JS value into
         // a context (every draw call would then throw in JS).
@@ -416,13 +582,11 @@ impl Chart {
             .and_then(|o| o.dyn_into::<CanvasRenderingContext2d>().ok())
     }
 
-    /// Pointer/touch scrubbing: hover (mouse) or press/slide (touch) on the
-    /// chart to snap the crosshair to the nearest sample instant and read
-    /// every visible series' value there in the `.chart-tip` popup. A touch
-    /// tap shows the popup and leaves it pinned after the finger lifts, so
-    /// the user can read it. Touching an axis away from any sample dismisses
-    /// the pin; a repeated tap on the crosshair does not toggle it closed.
-    /// Vertical page scrolling stays working (`touch-action: pan-y`).
+    /// Handles pointer scrubbing and drag-to-zoom on the chart.
+    ///
+    /// Quick taps scrub and pin touch tooltips. Horizontal drags select a
+    /// shared zoom span. Vertical page scrolling stays native
+    /// (`touch-action: pan-y`).
     fn attach_pointer_events(&mut self) {
         // `setPointerCapture`/`releasePointerCapture` are plain methods on
         // `EventTarget` (the capture target is `this`), so call them directly.
@@ -450,52 +614,52 @@ impl Chart {
                 let is_touch = p.pointer_type() == "touch";
                 match kind {
                     PointerKind::Down => {
-                        // Touch: avoid an immediate scrub when the press
-                        // starts on the pinned crosshair; other presses scrub
-                        // to a new instant.
-                        let mut scrub = true;
-                        if is_touch {
-                            let me = e.unchecked_ref::<web_sys::MouseEvent>();
-                            let x = me.client_x() as f64 - c2.get_bounding_client_rect().left();
-                            with_charts(|charts| {
-                                if let Some(chart) = charts.get_mut(&key) {
-                                    if chart.touch_id == 0 {
-                                        chart.touch_id = p.pointer_id();
-                                        // Remember the touch-down position so
-                                        // `scrub` can tell a scrub from a
-                                        // horizontal tab-swipe.
-                                        chart.touch_x = x;
-                                    }
-                                    if !chart.tip.class_list().contains("hidden")
-                                        && (chart.tip_px - x).abs() <= TOUCH_SWIPE_PX
-                                    {
-                                        // Keep the existing pin on pointer-down;
-                                        // pointer-up leaves it pinned.
-                                        scrub = false;
-                                    }
-                                }
+                        let me = e.unchecked_ref::<web_sys::MouseEvent>();
+                        let rect = c2.get_bounding_client_rect();
+                        let x = me.client_x() as f64 - rect.left();
+                        let y = me.client_y() as f64 - rect.top();
+                        let (accepted, scrub) = with_charts(|charts| {
+                            let Some(chart) = charts.get_mut(&key) else {
+                                return (false, false);
+                            };
+                            if chart.press.is_some() {
+                                return (false, false);
+                            }
+                            let scale = chart.scale();
+                            chart.press = Some(Press {
+                                id: p.pointer_id(),
+                                x,
+                                y,
+                                scale,
                             });
+                            let pinned = is_touch
+                                && !chart.tip.class_list().contains("hidden")
+                                && (chart.tip_px - x).abs() <= TOUCH_PIN_SLOP_PX;
+                            (true, !pinned)
+                        });
+                        if !accepted {
+                            return;
                         }
+                        let _ = c3.set_pointer_capture(p.pointer_id());
                         if scrub {
-                            let _ = c3.set_pointer_capture(p.pointer_id());
                             Chart::scrub(&c2, e);
                         }
                     }
-                    PointerKind::Move => Chart::scrub(&c2, e),
+                    PointerKind::Move => Chart::move_pointer(&c2, e),
                     PointerKind::Up => {
+                        finish_selection(p.pointer_id(), true);
                         let claimed = with_charts(|charts| {
                             if let Some(chart) = charts.get_mut(&key)
-                                && chart.touch_id == p.pointer_id()
+                                && chart.press.is_some_and(|press| press.id == p.pointer_id())
                             {
-                                chart.touch_id = 0;
+                                chart.press = None;
                                 true
                             } else {
                                 false
                             }
                         });
                         if is_touch {
-                            // Touch: the tooltip stays pinned where it was
-                            // shown (or hidden, if the swipe was let go).
+                            // Touch release preserves the tooltip's pinned or hidden state.
                             if claimed {
                                 let _ = c3.release_pointer_capture(p.pointer_id());
                             }
@@ -514,17 +678,15 @@ impl Chart {
                         }
                     }
                     PointerKind::Cancel => {
-                        // `pointercancel` (the browser took the gesture, e.g.
-                        // a scroll): drop the touch and the tooltip.
-                        if is_touch {
-                            with_charts(|charts| {
-                                if let Some(chart) = charts.get_mut(&key)
-                                    && chart.touch_id == p.pointer_id()
-                                {
-                                    chart.touch_id = 0;
-                                }
-                            });
-                        }
+                        // The browser took the gesture, e.g. for vertical scrolling.
+                        finish_selection(p.pointer_id(), false);
+                        with_charts(|charts| {
+                            if let Some(chart) = charts.get_mut(&key)
+                                && chart.press.is_some_and(|press| press.id == p.pointer_id())
+                            {
+                                chart.press = None;
+                            }
+                        });
                         Chart::hide_tip(&key);
                     }
                 }
@@ -532,11 +694,49 @@ impl Chart {
         }
     }
 
-    /// Pointer/touch scrubbing: extract the canvas-x from the event, leave
-    /// horizontal touch swipes alone (they are the tab-switch gesture,
-    /// handled in `ui`; vertical page scrolling stays working via
-    /// `touch-action: pan-y` on the page), and delegate to `show_tip`.
-    /// Touch pinning lives in the `pointerdown`/`pointerup` handlers above.
+    fn move_pointer(canvas: &HtmlCanvasElement, e: &web_sys::Event) {
+        let p = e.unchecked_ref::<PointerEvent>();
+        let m = e.unchecked_ref::<MouseEvent>();
+        let key = canvas
+            .id()
+            .strip_prefix("chart-")
+            .unwrap_or_default()
+            .to_string();
+        let rect = canvas.get_bounding_client_rect();
+        let x = m.client_x() as f64 - rect.left();
+        let y = m.client_y() as f64 - rect.top();
+        let press = with_charts_ref(|charts| charts.get(&key).and_then(|chart| chart.press));
+        let Some(press) = press.filter(|press| press.id == p.pointer_id()) else {
+            Chart::scrub(canvas, e);
+            return;
+        };
+        let selecting = with_zoom(|zoom| {
+            if let Some(selection) = zoom.selection.as_mut()
+                && selection.pointer_id == p.pointer_id()
+                && selection.chart_key == key
+            {
+                selection.set_position(x);
+                true
+            } else {
+                false
+            }
+        });
+        if selecting {
+            e.prevent_default();
+            refresh_selection_overlay(&key);
+            return;
+        }
+        let dx = x - press.x;
+        let dy = y - press.y;
+        if dx.abs() >= ZOOM_MIN_SPAN_PX && dx.abs() > dy.abs() * ZOOM_DOMINANCE {
+            e.prevent_default();
+            begin_selection(&key, press, x);
+            return;
+        }
+        Chart::scrub(canvas, e);
+    }
+
+    /// Shows the scrub tooltip for a canvas pointer position.
     fn scrub(canvas: &HtmlCanvasElement, e: &web_sys::Event) {
         let p = e.unchecked_ref::<PointerEvent>();
         let ptype = p.pointer_type();
@@ -547,21 +747,7 @@ impl Chart {
             .unwrap_or_default()
             .to_string();
         let rect = canvas.get_bounding_client_rect();
-        // `MouseEvent` exposes `client_x` directly (same event).
         let x = m.client_x() as f64 - rect.left();
-        // A horizontal touch swipe is the tab-switch gesture
-        // (ui::init_swipe); let it go instead of scrubbing. `touch_x` is
-        // the touch-down position (recorded on `pointerdown`).
-        let swipe = with_charts(|charts| {
-            charts.get(&key).is_some_and(|chart| {
-                ptype != "mouse"
-                    && chart.touch_id == p.pointer_id()
-                    && (x - chart.touch_x).abs() > TOUCH_SWIPE_PX
-            })
-        });
-        if swipe {
-            return;
-        }
         Chart::show_tip(&key, x, ptype != "mouse");
     }
 
@@ -822,15 +1008,22 @@ pub fn hide_all_tips() {
 /// separately: bucketing the mixed buffer would average CP and mains
 /// values into fiction.
 fn extract_series(metrics: &[&MetricDef]) -> SeriesMap {
-    state::with_state(|s| extract_series_from(&s.metrics, metrics))
+    state::with_state(|s| extract_series_from(&s.metrics, metrics, None))
 }
 
-fn extract_series_from(samples: &[Metrics], metrics: &[&MetricDef]) -> SeriesMap {
+fn extract_series_from(
+    samples: &[Metrics],
+    metrics: &[&MetricDef],
+    range: Option<(i64, i64)>,
+) -> SeriesMap {
     let mut ds = HashMap::new();
     for m in metrics {
         for ser in m.series {
             let raw: Vec<(i64, f64)> = samples
                 .iter()
+                .filter(|sample| {
+                    range.is_none_or(|(from, to)| (from..=to).contains(&sample.ts().0))
+                })
                 .filter_map(|sample| {
                     state::metric_value_of(m.key, ser.source, sample).map(|v| (sample.ts().0, v))
                 })
@@ -872,8 +1065,11 @@ fn downsample_pairs<'a>(
     Cow::Owned(out)
 }
 
-/// (Re)draw every enabled chart from the current sample window.
+/// Redraws every enabled chart from the current sample window.
 pub fn sync() {
+    if zoom_active() {
+        return;
+    }
     auto_enable();
     drop_disabled();
     let enabled: Vec<&MetricDef> = METRICS
@@ -895,15 +1091,196 @@ pub fn sync() {
             let chart = charts
                 .entry(m.key.to_string())
                 .or_insert_with(|| Chart::new(m));
-            draw(chart, m, &ds, window);
+            draw(chart, m, &ds, window, None);
         });
     }
     set_last_ds(ds, window);
     refresh_pinned_tips();
 }
 
-/// Redraw without (re)filtering; used on window resize.
+/// Selects the current time-scale chip only when no zoom is established.
+fn refresh_scale_chip_selection() {
+    let window = state::with_state(|s| s.window);
+    let zoomed = has_active_zoom();
+    let buttons = dom::query_all("#scale-btns button[data-ms]");
+    for i in 0..buttons.length() {
+        let Some(button) = buttons.item(i) else {
+            continue;
+        };
+        let button = button.unchecked_into::<web_sys::Element>();
+        let ms = dom::attr(&button, "data-ms").and_then(|value| value.parse::<i64>().ok());
+        if !zoomed && ms == Some(window) {
+            dom::add_class(&button, "active");
+        } else {
+            dom::remove_class(&button, "active");
+        }
+    }
+}
+
+/// Clears the shared zoom or span selection without redrawing.
+///
+/// Dismisses open tooltips when an established zoom exits.
+pub fn clear_zoom() {
+    let was_zoomed = has_active_zoom();
+    with_zoom(|zoom| {
+        zoom.active = None;
+        zoom.selection = None;
+    });
+    hide_selection_overlays();
+    clear_presses();
+    if was_zoomed {
+        hide_all_tips();
+    }
+    refresh_scale_chip_selection();
+}
+
+/// Clears the shared zoom or span selection and redraws the live plots.
+pub fn reset_zoom() {
+    clear_zoom();
+    sync();
+}
+
+/// Redraws after a visibility change without clearing an established zoom.
+///
+/// Cancels a pending selection. Live plots redraw from the latest samples.
+pub fn refresh_visibility() {
+    if selection_active() {
+        clear_selection();
+        clear_presses();
+    }
+    if !has_active_zoom() {
+        sync();
+        return;
+    }
+    drop_disabled();
+    render_zoom(false);
+}
+
+fn clear_selection() {
+    with_zoom(|zoom| zoom.selection = None);
+    hide_selection_overlays();
+}
+
+fn hide_selection_overlays() {
+    with_charts(|charts| {
+        for chart in charts.values_mut() {
+            dom::add_class(&chart.zoom_overlay, "hidden");
+        }
+    });
+}
+
+fn clear_presses() {
+    with_charts(|charts| {
+        for chart in charts.values_mut() {
+            chart.press = None;
+        }
+    });
+}
+
+fn refresh_selection_overlay(key: &str) {
+    let overlay = with_selection_ref(|selection| {
+        (selection.chart_key == key).then_some((selection.overlay(), selection.scale))
+    })
+    .flatten();
+    let Some(((left, width), scale)) = overlay else {
+        return;
+    };
+    with_charts(|charts| {
+        if let Some(chart) = charts.get_mut(key) {
+            dom::set_style(
+                &chart.zoom_overlay,
+                "left",
+                &format!("{:.0}px", left + scale.overlay_x),
+            );
+            dom::set_style(
+                &chart.zoom_overlay,
+                "top",
+                &format!("{:.0}px", scale.plot_t + scale.overlay_y),
+            );
+            dom::set_style(&chart.zoom_overlay, "width", &format!("{width:.0}px"));
+            dom::set_style(
+                &chart.zoom_overlay,
+                "height",
+                &format!("{:.0}px", (scale.plot_b - scale.plot_t).max(0.0)),
+            );
+            dom::remove_class(&chart.zoom_overlay, "hidden");
+        }
+    });
+}
+
+fn begin_selection(key: &str, press: Press, current_x: f64) {
+    if selection_active() {
+        return;
+    }
+    let samples = with_active_zoom_ref(|zoom| zoom.samples.clone())
+        .unwrap_or_else(|| state::with_state(|s| s.metrics.clone()));
+    let selection = Selection::new(key.to_string(), press, current_x, samples);
+    with_zoom(|zoom| zoom.selection = Some(selection));
+    let _ = with_selection_ref(Selection::render_base);
+    Chart::hide_tip(key);
+    refresh_selection_overlay(key);
+}
+
+fn finish_selection(pointer_id: i32, apply: bool) {
+    let finished = with_zoom(|zoom| {
+        let selection = zoom.selection.take()?;
+        if selection.pointer_id != pointer_id {
+            zoom.selection = Some(selection);
+            return None;
+        }
+        if apply && let Some(range) = selection.range() {
+            zoom.active = Some(Zoom::new(range, selection.samples));
+        }
+        Some(())
+    });
+    let Some(()) = finished else {
+        return;
+    };
+    refresh_scale_chip_selection();
+    hide_selection_overlays();
+    if has_active_zoom() {
+        render_zoom(false);
+    } else {
+        sync();
+    }
+}
+
+fn render_range(samples: &[Metrics], range: (i64, i64), resize: bool) {
+    let enabled: Vec<&MetricDef> = METRICS
+        .iter()
+        .filter(|m| state::is_enabled(m.key))
+        .collect();
+    let ds = extract_series_from(samples, &enabled, Some(range));
+    let window = range.1 - range.0;
+    for m in &enabled {
+        with_charts(|charts| {
+            let chart = charts
+                .entry(m.key.to_string())
+                .or_insert_with(|| Chart::new(m));
+            if resize {
+                chart.resize();
+            }
+            draw(chart, m, &ds, window, Some(range));
+        });
+    }
+    set_last_ds(ds, window);
+    refresh_pinned_tips();
+}
+
+fn render_zoom(resize: bool) {
+    let _ = with_active_zoom_ref(|zoom| zoom.render(resize));
+}
+
+/// Redraws all charts on resize, preserving a frozen zoom when active.
 fn redraw_all() {
+    if selection_active() {
+        clear_selection();
+        clear_presses();
+    }
+    if has_active_zoom() {
+        render_zoom(true);
+        return;
+    }
     let keys: Vec<String> = with_charts_ref(|charts| charts.keys().cloned().collect());
     let metrics: Vec<&MetricDef> = keys
         .iter()
@@ -915,7 +1292,7 @@ fn redraw_all() {
         with_charts(|charts| {
             if let Some(chart) = charts.get_mut(m.key) {
                 chart.resize();
-                draw(chart, m, &ds, window);
+                draw(chart, m, &ds, window, None);
             }
         });
     }
@@ -967,6 +1344,16 @@ fn x_of_t(plot_l: f64, plot_r: f64, xmin: i64, xmax: i64, t: i64) -> f64 {
         return plot_l;
     }
     plot_l + (t as f64 - xmin as f64) / (xmax - xmin) as f64 * (plot_r - plot_l)
+}
+
+/// Maps a CSS-pixel x coordinate to an epoch-milliseconds timestamp.
+///
+/// Returns `xmin` for a degenerate scale.
+fn t_of_x(plot_l: f64, plot_r: f64, xmin: i64, xmax: i64, x: f64) -> i64 {
+    if plot_r <= plot_l || xmax <= xmin {
+        return xmin;
+    }
+    xmin + ((x - plot_l) / (plot_r - plot_l) * (xmax - xmin) as f64).round() as i64
 }
 
 /// Chooses a rounded time step targeting about six ticks.
@@ -1082,7 +1469,13 @@ fn tick_label(v: f64, decimals: usize) -> String {
     format!("{v:.decimals$}")
 }
 
-fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
+fn draw(
+    chart: &mut Chart,
+    m: &MetricDef,
+    ds: &SeriesMap,
+    window: i64,
+    fixed_range: Option<(i64, i64)>,
+) {
     let ctx = match chart.ctx() {
         Some(c) => c,
         None => return,
@@ -1111,7 +1504,7 @@ fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
         return;
     }
 
-    // X range across all visible series (+ slack at both ends).
+    // Use the frozen range when zoomed, otherwise the data range plus slack.
     let x0 = series
         .iter()
         .filter_map(|(_, p)| p.first())
@@ -1124,9 +1517,10 @@ fn draw(chart: &mut Chart, m: &MetricDef, ds: &SeriesMap, window: i64) {
         .map(|p| p.0)
         .max()
         .expect("non-empty series");
-    let slack = x_slack_ms(window);
-    let xmin = x0 - slack;
-    let xmax = x1 + slack;
+    let (xmin, xmax) = fixed_range.unwrap_or_else(|| {
+        let slack = x_slack_ms(window);
+        (x0 - slack, x1 + slack)
+    });
 
     // Y range across all visible series (one shared axis).
     let mut data_min = f64::INFINITY;
@@ -1328,7 +1722,11 @@ mod tests {
         fn reset() {
             with_charts(|charts| charts.clear());
             LAST_DS.with(|ds| *ds.borrow_mut() = None);
+            ZOOM.with(|zoom| *zoom.borrow_mut() = ZoomState::default());
             if let Some(host) = dom::el_option("charts") {
+                host.remove();
+            }
+            if let Some(host) = dom::el_option("scale-btns") {
                 host.remove();
             }
             state::with_state(|s| *s = state::ClientState::default());
@@ -1368,6 +1766,32 @@ mod tests {
             .collect()
     }
 
+    fn add_scale_chips(current: i64) {
+        let host = dom::create("div");
+        host.set_id("scale-btns");
+        for (name, ms) in [("current", current), ("other", DAY_MS)] {
+            let button = dom::create("button");
+            button.set_id(&format!("scale-test-{name}"));
+            button
+                .set_attribute("data-ms", &ms.to_string())
+                .expect("data-ms");
+            if ms == current {
+                dom::add_class(&button, "active");
+            }
+            host.append_child(&button).expect("scale chip");
+        }
+        dom::document()
+            .body()
+            .expect("body")
+            .append_child(&host)
+            .expect("append #scale-btns");
+    }
+
+    fn scale_chip_active(name: &str) -> bool {
+        let chip = dom::el_html(&format!("scale-test-{name}"));
+        dom::has_class(chip.unchecked_ref::<Element>(), "active")
+    }
+
     /// Build points from inter-sample spacings (seconds→ms), starting at t=0.
     fn pts(spacings_s: &[i64]) -> Vec<(i64, f64)> {
         let mut t = 0i64;
@@ -1377,6 +1801,60 @@ mod tests {
             out.push((t, 1.0));
         }
         out
+    }
+
+    #[test]
+    fn selection_range_uses_drag_bounds() {
+        let scale = ChartScale {
+            xmin: 0,
+            xmax: 1_000,
+            plot_l: 0.0,
+            plot_r: 100.0,
+            plot_t: 10.0,
+            plot_b: 110.0,
+            overlay_x: 5.0,
+            overlay_y: 6.0,
+        };
+        let press = Press {
+            id: 7,
+            x: 20.0,
+            y: 10.0,
+            scale,
+        };
+        let mut selection = Selection::new("power".to_string(), press, 80.0, Vec::new());
+        assert_eq!(selection.range(), Some((200, 800)));
+        assert_eq!(selection.overlay(), (20.0, 60.0));
+
+        selection.set_position(0.0);
+        assert_eq!(selection.range(), Some((0, 200)));
+        assert_eq!(selection.overlay(), (0.0, 20.0));
+
+        selection.set_position(25.0);
+        assert_eq!(selection.range(), None);
+
+        let press = Press {
+            scale: ChartScale {
+                plot_r: 0.0,
+                ..scale
+            },
+            ..press
+        };
+        let selection = Selection::new("power".to_string(), press, 80.0, Vec::new());
+        assert_eq!(selection.range(), None);
+    }
+
+    #[test]
+    fn extract_series_filters_to_the_requested_range() {
+        let samples = vec![
+            sample(0),
+            sample(500),
+            sample(1_000),
+            sample(1_500),
+            sample(2_000),
+        ];
+        let ds = extract_series_from(&samples, &[metric("power")], Some((500, 1_500)));
+        let points = &ds[&("power".to_string(), MetricSource::MeterValues)];
+        assert_eq!(points.as_slice(), &[(500, 5.0), (1_000, 5.0), (1_500, 5.0)]);
     }
 
     #[test]
@@ -1662,7 +2140,7 @@ mod tests {
                 ]
             })
             .collect();
-        let ds = extract_series_from(&samples, &[metric("power")]);
+        let ds = extract_series_from(&samples, &[metric("power")], None);
         for (source, expected) in [
             (MetricSource::MeterValues, 7.0),
             (MetricSource::DpmData, 7.72),
@@ -1778,6 +2256,175 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn zoom_freezes_sync_and_tracks_scale_chips() {
+        let _fixture = BrowserFixture::new();
+        state::with_state(|s| {
+            s.power = true;
+            s.energy = false;
+            s.voltage = false;
+            s.temp = false;
+            s.user_toggled = state::METRIC_KEYS.to_vec();
+            s.window = 10 * MINUTE_MS;
+            s.metrics = (0..20).map(sample).collect();
+        });
+        add_scale_chips(10 * MINUTE_MS);
+        sync();
+        assert!(scale_chip_active("current"));
+        assert!(!scale_chip_active("other"));
+
+        let chart_range = || {
+            with_charts_ref(|charts| {
+                let power = charts.get("power").expect("power chart");
+                (power.xmin, power.xmax)
+            })
+        };
+        let live_range = chart_range();
+        let press = with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            let scale = power.scale();
+            Press {
+                id: 1,
+                x: scale.plot_l + (scale.plot_r - scale.plot_l) * 0.2,
+                y: scale.plot_t,
+                scale,
+            }
+        });
+        let end_x = press.scale.plot_l + (press.scale.plot_r - press.scale.plot_l) * 0.6;
+        begin_selection("power", press, end_x);
+        assert!(selection_active());
+        assert!(scale_chip_active("current"));
+        with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            assert!(!power.zoom_overlay.class_list().contains("hidden"));
+        });
+        finish_selection(1, true);
+        assert!(!selection_active());
+        assert!(!scale_chip_active("current"));
+        assert!(!scale_chip_active("other"));
+        with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            assert!(power.zoom_overlay.class_list().contains("hidden"));
+        });
+        let zoom_range = chart_range();
+        assert_ne!(live_range, zoom_range);
+        let frozen_ds = LAST_DS.with(|ds| ds.borrow().clone());
+        let tip_x = with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            power.plot_l + (power.plot_r - power.plot_l) * 0.5
+        });
+        let tip_is_open = || {
+            with_charts_ref(|charts| {
+                let power = charts.get("power").expect("power chart");
+                !power.tip.class_list().contains("hidden") && power.tip_px >= 0.0
+            })
+        };
+        Chart::show_tip("power", tip_x, false);
+        assert!(tip_is_open());
+
+        state::push_metric(sample(10_000));
+        sync();
+
+        assert!(tip_is_open());
+        assert_eq!(chart_range(), zoom_range);
+        assert_eq!(LAST_DS.with(|ds| ds.borrow().clone()), frozen_ds);
+        reset_zoom();
+        assert!(!zoom_active());
+        assert!(!tip_is_open());
+        with_charts_ref(|charts| {
+            let power = charts.get("power").expect("power chart");
+            assert!(power.xhair.class_list().contains("hidden"));
+            assert_eq!(power.tip_px, -1.0);
+        });
+        assert!(scale_chip_active("current"));
+        assert!(!scale_chip_active("other"));
+        assert_ne!(chart_range(), live_range);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn visibility_changes_preserve_frozen_zoom() {
+        let _fixture = BrowserFixture::new();
+        state::with_state(|s| {
+            s.power = true;
+            s.energy = false;
+            s.voltage = false;
+            s.temp = false;
+            s.user_toggled = state::METRIC_KEYS.to_vec();
+            s.window = 10 * MINUTE_MS;
+            s.metrics = (0..20)
+                .flat_map(|t| {
+                    [
+                        sample(t),
+                        Metrics::DpmData(DpmSelection {
+                            ts: Ts(t),
+                            power: Some(6_000),
+                            voltage: Some(234),
+                        }),
+                    ]
+                })
+                .collect();
+        });
+        sync();
+
+        let scale = with_charts_ref(|charts| charts.get("power").expect("power chart").scale());
+        let from_x = scale.plot_l + (scale.plot_r - scale.plot_l) * 0.2;
+        let to_x = scale.plot_l + (scale.plot_r - scale.plot_l) * 0.6;
+        let range = (
+            t_of_x(scale.plot_l, scale.plot_r, scale.xmin, scale.xmax, from_x),
+            t_of_x(scale.plot_l, scale.plot_r, scale.xmin, scale.xmax, to_x),
+        );
+        let samples = state::with_state(|s| s.metrics.clone());
+        with_zoom(|zoom| zoom.active = Some(Zoom::new(range, samples)));
+        render_zoom(false);
+
+        let chart_range = || {
+            with_charts_ref(|charts| {
+                let power = charts.get("power").expect("power chart");
+                (power.xmin, power.xmax)
+            })
+        };
+        let canvas =
+            with_charts_ref(|charts| charts.get("power").expect("power chart").canvas.clone());
+        let zoom_range = chart_range();
+        let snapshot = || {
+            with_active_zoom_ref(|zoom| (zoom.samples.as_ptr(), zoom.samples.len()))
+                .expect("samples")
+        };
+        let frozen_snapshot = snapshot();
+        let original = canvas.to_data_url().expect("canvas data");
+
+        let items = legend_items();
+        items[0].unchecked_ref::<web_sys::HtmlElement>().click();
+        assert!(has_active_zoom());
+        assert_eq!(chart_range(), zoom_range);
+        assert_eq!(snapshot(), frozen_snapshot);
+        assert!(with_charts_ref(|charts| charts
+            .get("power")
+            .expect("power chart")
+            .hidden_series
+            .contains(&MetricSource::DpmData)));
+        assert_ne!(canvas.to_data_url().expect("canvas data"), original);
+
+        items[0].unchecked_ref::<web_sys::HtmlElement>().click();
+        assert_eq!(canvas.to_data_url().expect("canvas data"), original);
+
+        state::mark_user_toggled("power");
+        assert!(!state::toggle("power"));
+        refresh_visibility();
+        assert!(!with_charts_ref(|charts| charts.contains_key("power")));
+        assert!(has_active_zoom());
+        assert_eq!(with_active_zoom_ref(|zoom| zoom.range), Some(zoom_range));
+
+        assert!(state::toggle("power"));
+        refresh_visibility();
+        assert!(has_active_zoom());
+        assert_eq!(chart_range(), zoom_range);
+        assert_eq!(snapshot(), frozen_snapshot);
+        let restored =
+            with_charts_ref(|charts| charts.get("power").expect("power chart").canvas.clone());
+        assert_eq!(restored.to_data_url().expect("canvas data"), original);
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]

@@ -53,42 +53,51 @@ fn swipe_client_xy(e: &web_sys::Event) -> (f64, f64) {
     (m.client_x() as f64, m.client_y() as f64)
 }
 
-/// True when the pointer is currently held down on a control that owns the
-/// gesture (a range slider, or a SoC number input whose text selection /
-/// caret drag must not switch tabs).
-fn pointer_on_slider(e: &web_sys::Event) -> bool {
+/// Returns whether the event target is a text input whose caret drag must not switch tabs.
+fn pointer_on_text_input(e: &web_sys::Event) -> bool {
     let Some(target) = e
         .target()
         .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
     else {
         return false;
     };
-    if dom::attr(&target, "type").as_deref() == Some("range") {
-        return true;
-    }
     matches!(
         dom::attr(&target, "id").as_deref(),
         Some("target") | Some("init-soc")
     )
 }
 
-/// Horizontal swipe (touch) / mouse drag switches between tabs.
+/// Returns whether the event target is a metric plot canvas.
+fn pointer_on_plot(e: &web_sys::Event) -> bool {
+    let Some(target) = e
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return false;
+    };
+    target.tag_name() == "CANVAS"
+        && dom::attr(&target, "id").is_some_and(|id| id.starts_with("chart-"))
+}
+
+/// Switches tabs for horizontal swipes that start outside metric plots.
 ///
-/// The page keeps native vertical scrolling (`touch-action: pan-y`), and the
-/// chart scrub keeps working (it claims the gesture and captures the pointer,
-/// so the page never sees the `pointerup`). A swipe is a fast horizontal
-/// release: > `SWIPE_MIN_PX` horizontal travel, horizontal-dominant, and
-/// shorter than `SWIPE_MAX_MS` (slow drags are left to the browser, which
-/// cancels them with `pointercancel` when it starts scrolling).
+/// A drag starting on a plot belongs to scrubbing or zoom selection. The page
+/// keeps native vertical scrolling (`touch-action: pan-y`). Outside drags switch
+/// tabs on a horizontal-dominant release beyond `SWIPE_MIN_PX`. Touch drags
+/// must also release within `SWIPE_MAX_MS`.
 pub(crate) fn init_swipe() {
     on(&dom::document(), "pointerdown", |e| {
         let p = e.unchecked_ref::<PointerEvent>();
         let (x, y) = swipe_client_xy(e);
         with_ui(|ui| {
-            if pointer_on_slider(e) {
-                // The gesture is the slider's: remember it so a horizontal drag on
-                // the slider never switches tabs (and clear it on release below).
-                ui.slider_down = true;
+            if pointer_on_plot(e) {
+                ui.swipe.id = None;
+                ui.swipe.claimed = false;
+                return;
+            }
+            if pointer_on_text_input(e) {
+                // Preserve caret selection instead of switching tabs on a horizontal drag.
+                ui.text_input_down = true;
                 return;
             }
             ui.swipe.id = Some(p.pointer_id());
@@ -118,7 +127,7 @@ pub(crate) fn init_swipe() {
     });
     on(&dom::document(), "pointerup", |e| {
         let p = e.unchecked_ref::<PointerEvent>();
-        with_ui(|ui| ui.slider_down = false);
+        with_ui(|ui| ui.text_input_down = false);
         let (x, y) = swipe_client_xy(e);
         // Compute the swipe decision under a *scoped* borrow, so the
         // `was_claimed` block below can re-enter `with_ui` safely (a nested
@@ -168,7 +177,7 @@ pub(crate) fn init_swipe() {
     on(&dom::document(), "pointercancel", |e| {
         let p = e.unchecked_ref::<PointerEvent>();
         with_ui(|ui| {
-            ui.slider_down = false;
+            ui.text_input_down = false;
             if ui.swipe.id == Some(p.pointer_id()) {
                 ui.swipe.id = None;
                 ui.swipe.claimed = false;
@@ -206,8 +215,8 @@ pub(crate) fn init_wheel_tabs() {
         if with_ui_ref(|ui| ui.confirm_open) {
             return;
         }
-        if with_ui_ref(|ui| ui.slider_down) {
-            return; // the drag is a slider's, not a tab swipe
+        if with_ui_ref(|ui| ui.text_input_down) {
+            return; // caret selection owns the gesture
         }
         let name = active_tab();
         let dir = if tx < 0 { 1 } else { -1 };
