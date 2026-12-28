@@ -9,9 +9,11 @@ use super::catchup::{RefreshScope, refresh};
 use crate::ui::on;
 use crate::{dom, plot, state};
 
-/// Activate tab `name` — button click, swipe or wheel: toggle the DOM,
-/// (re)draw the charts when entering metrics, and persist the selection.
+/// Activates a tab and clears any shared zoom.
+///
+/// The metrics pane redraws on entry and the active tab is persisted.
 pub(crate) fn activate_tab(name: &str) {
+    plot::clear_zoom();
     let all_btns = dom::query_all(".tab");
     for i in 0..all_btns.length() {
         if let Some(x) = all_btns.item(i) {
@@ -90,14 +92,14 @@ pub(crate) fn init_metrics_controls() {
             } else {
                 dom::remove_class(&b2, "active");
             }
-            plot::sync();
+            plot::refresh_visibility();
             state::save_prefs();
         });
     }
 
     // Window scale buttons.
     let scales: [(&str, i64); 5] = [
-        ("2 h", 2 * 60 * 60 * 1_000),
+        ("2 h", state::DEFAULT_WINDOW_MS),
         ("6 h", 6 * 60 * 60 * 1_000),
         ("12 h", 12 * 60 * 60 * 1_000),
         ("24 h", 24 * 60 * 60 * 1_000),
@@ -129,6 +131,7 @@ pub(crate) fn init_metrics_controls() {
         let b2 = b.clone();
         on(b, "click", move |_e| {
             state::with_state(|s| s.window = ms);
+            plot::reset_zoom();
             let b2_node = b2.unchecked_ref::<web_sys::Node>();
             for x in all.iter() {
                 let x_node = x.unchecked_ref::<web_sys::Node>();
@@ -146,4 +149,8 @@ pub(crate) fn init_metrics_controls() {
             refresh(RefreshScope::MetricsOnly);
         });
     }
+
+    on(&dom::el_html("plot-zoom-reset"), "click", |_e| {
+        plot::reset_zoom();
+    });
 }

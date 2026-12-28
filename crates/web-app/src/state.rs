@@ -94,8 +94,8 @@ const PREFS_KEY: &str = "charge-system.web-app.prefs";
 /// The toggleable metrics, in `METRICS` display order.
 pub const METRIC_KEYS: [&str; 4] = ["power", "energy", "voltage", "temp"];
 
-/// Default metrics window (1 h), also the fallback in `init_metrics_controls`.
-pub const DEFAULT_WINDOW_MS: i64 = 3_600_000;
+/// Default metrics window (2 h).
+pub const DEFAULT_WINDOW_MS: i64 = 2 * 60 * 60 * 1_000;
 
 /// The enabled flag of metric `key`, if it is a known metric.
 fn metric_flag<'a>(s: &'a mut ClientState, key: &str) -> Option<&'a mut bool> {
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn default_state() {
         let s = ClientState::default();
-        assert_eq!(s.window, 3_600_000);
+        assert_eq!(s.window, 7_200_000);
         assert!(s.power);
         assert!(s.temp);
         assert!(!s.energy);

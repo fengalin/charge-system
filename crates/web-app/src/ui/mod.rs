@@ -110,24 +110,23 @@ pub(crate) struct Ui {
     /// Confirmation-dialog pending resolution, if the dialog is open.
     pub confirm_resolve: Option<ConfirmResolve>,
     pub confirm_open: bool,
-    /// Pointer swipe state (horizontal drag on the page switches tabs).
+    /// Pointer swipe state (horizontal drag outside plots switches tabs).
     pub swipe: SwipeState,
-    /// Set while a pointer is down on a control that owns the gesture (a
-    /// range slider, or the SoC number inputs): tab-switch gestures (swipe +
-    /// wheel) must not fight it.
-    pub slider_down: bool,
+    /// Set while a text-input caret drag owns the pointer.
+    pub text_input_down: bool,
 }
 
-/// Pending horizontal pointer drag; a fast enough horizontal release moves to
-/// the previous/next tab. `id == None` when no pointer is held.
+/// Tracks a horizontal pointer drag outside metric plots.
+///
+/// A horizontal-dominant release moves to the previous/next tab. `id == None`
+/// when no pointer is held.
 #[derive(Clone, Copy)]
 pub(crate) struct SwipeState {
     pub id: Option<i32>,
     pub x: f64,
     pub y: f64,
     pub t: i64,
-    /// Set once the drag leaves the `pan-y` zone (charts only) and starts
-    /// moving; from then on the gesture is ours and must not trigger a click.
+    /// Set once horizontal movement claims the drag so its trailing click can be suppressed.
     pub claimed: bool,
 }
 
@@ -166,7 +165,7 @@ thread_local! {
         confirm_resolve: None,
         confirm_open: false,
         swipe: SWIPE_STATE_INIT,
-        slider_down: false,
+        text_input_down: false,
     });
 }
 

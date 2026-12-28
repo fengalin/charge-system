@@ -238,8 +238,9 @@ The hand-rolled plotter supports one or two metric sources per chart:
   series with no sample within the snap radius (`SNAP_PX`) gets no row,
   never a value read from far away — so a tap never has to guess which
   series was meant (touch screens). The popup survives data redraws (SSE
-  samples): it re-snaps and updates instead of being wiped; an explicit
-  window-scale change dismisses it. On touch screens, the popup stays pinned
+  samples): it re-snaps and updates instead of being wiped. Leaving an
+  established zoom or changing the window scale dismisses it. On touch screens,
+  the popup stays pinned
   after release. Touching an axis away from any sample dismisses it; repeated
   taps are not a reliable toggle. A dedicated repeat-tap dismissal gesture is
   intentionally not implemented: distinguishing it from scrubs, swipes and
@@ -277,14 +278,26 @@ The hand-rolled plotter supports one or two metric sources per chart:
   fills only on single-series charts — stacked translucent fills of two
   overlapping series just muddy the chart. When present, fills are drawn
   first and lines on top, so a fill never washes over another series' line.
+- Shared zoom uses a horizontal drag starting on a plot. Quick taps still
+  scrub. Movement updates only a selection overlay, and release applies the
+  range once. Drags starting outside plots keep their tab-switch behavior.
+  Vertical touch movement still scrolls or cancels the gesture. The Live button
+  resets to the latest state with one normal sync. All plots share one
+  transient range and sample snapshot, which is not persisted. Incoming metrics
+  still update state and status tiles, but cannot redraw the zoomed canvases or
+  replace `LAST_DS`. Cancelling a nested selection restores the previous zoom.
+  Scale and tab actions clear zoom. The time-scale chip is unselected while
+  zoomed and reselected when zoom clears. Metric toggles and legend chips cancel
+  a pending selection but preserve an established zoom.
 - Responsive: canvas sized to its container; redraw on window resize + on
-  data change. `devicePixelRatio` scaling for crisp lines.
+  data change when live. A zoomed resize reuses the frozen snapshot, while a
+  pending selection is cancelled. `devicePixelRatio` scaling for crisp lines.
 - Live: append on SSE `metrics` (sorted insert by `(ts, source)` — both
-  sources carry their own device clock) and redraw event-driven (there is
-  **no periodic tick** in the app); the auto-enable rule ("metric with no data
-  in the window is hidden") runs on every plot sync but never touches a metric the
-  user explicitly toggled. The status tiles read the newest `MeterValues`
-  sample only.
+  sources carry their own device clock) and redraw event-driven when not
+  zoomed (there is **no periodic tick** in the app). The auto-enable rule
+  ("metric with no data in the window is hidden") runs on every live plot sync
+  but never touches a metric the user explicitly toggled. The status tiles read
+  the newest `MeterValues` sample only.
 
 ## Frontend update protocol (current)
 
@@ -308,7 +321,10 @@ synchronization across devices. A timeframe change keeps its existing single
 metrics request and does not fetch state or start polling.
 
 **Steady state — event-driven.** SSE `metrics` appends one sample (sorted by
-`(ts, source)`) and re-syncs the plots when the metrics tab is active,
+`(ts, source)`) and re-syncs the plots when the metrics tab is active and no
+shared zoom or span selection is active. While zoomed or selecting, the sample
+still updates local state and status tiles, but the frozen canvases and
+`LAST_DS` are left untouched.
 `status` appends a client-side log entry + updates the session badge,
 `bms_update` merges into `ServerState.bms`, `charging_plan` applies the
 `AppliedChargingPlan` locally
