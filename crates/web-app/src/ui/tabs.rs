@@ -97,11 +97,11 @@ pub(crate) fn init_metrics_controls() {
 
     // Window scale buttons.
     let scales: [(&str, i64); 5] = [
-        ("10 min", 600_000),
-        ("1 h", 3_600_000),
-        ("6 h", 21_600_000),
-        ("24 h", 86_400_000),
-        ("7 d", 604_800_000),
+        ("2 h", 2 * 60 * 60 * 1_000),
+        ("6 h", 6 * 60 * 60 * 1_000),
+        ("12 h", 12 * 60 * 60 * 1_000),
+        ("24 h", 24 * 60 * 60 * 1_000),
+        ("48 h", 48 * 60 * 60 * 1_000),
     ];
     let seg = dom::el_html("scale-btns");
     let cur = state::with_state(|s| s.window);
