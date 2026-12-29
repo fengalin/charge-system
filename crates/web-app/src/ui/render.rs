@@ -252,12 +252,6 @@ pub(crate) fn render_tiles() {
                     .unwrap_or_else(|| "—".to_string()),
             ),
             (
-                "Voltage",
-                cp_value("voltage")
-                    .map(|v| format!("{v:.0} V"))
-                    .unwrap_or_else(|| "—".to_string()),
-            ),
-            (
                 "CP temperature",
                 cp_value("temp")
                     .map(|t| format!("{t:.0} °C"))
