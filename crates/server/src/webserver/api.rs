@@ -195,11 +195,8 @@ async fn apply_plan(
     State(st): State<AppState>,
     JsonBody(plan): JsonBody<ChargingPlan>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Apply the plan on the EVSE: the dispatcher runs `evse.set_charging_plan`
-    // (BMS-based schedule computation, DB persistence, SetChargingProfile
-    // queued for the charging point) and broadcasts a `ChargingPlan`
-    // notification, which updates the webserver's world and reaches this page
-    // through the SSE stream.
+    // The response only queues the command. The resulting plan reaches this
+    // page through the notification stream after the dispatcher processes it.
     info!(%plan, "applying plan");
     send_cmd(&st, CommandToChargingPoint::SetChargingPlan(plan)).await?;
 
@@ -207,11 +204,6 @@ async fn apply_plan(
 }
 
 async fn stop_plan(State(st): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    // Replace the plan in effect on the EVSE with the default (Blocking) plan:
-    // the dispatcher runs `evse.set_charging_plan` (inactivates the active
-    // schedule, installs the permanent 0 W one) and the resulting
-    // `ChargingPlan` notification updates the world and reaches this page
-    // through the SSE stream.
     send_cmd(
         &st,
         CommandToChargingPoint::SetChargingPlan(ChargingPlan::Blocking),

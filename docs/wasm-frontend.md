@@ -63,7 +63,9 @@ These are the "type hops" and semantic changes the maintainer flagged.
    timestamps come from the mains counter), so the server stores samples
    sorted by `(ts, source)` and the client buffer uses the same ordering on
    insert, with repeated keys replacing the earlier sample — never arrival
-   order.
+   order. CP samples are forwarded as reported, without merging fields from
+   adjacent samples. A later power-only sample therefore does not inherit an
+   earlier voltage, avoiding stale or duplicated plot values.
 3. **No simulator.** `SimState` is gone. `GET /api/state` has no `sim` block;
    `ServerState` = `{ ts, bms: Bms, status: ChargeStatus,
    charging_plan: AppliedChargingPlan }`, where `charging_plan` is the plan
@@ -86,12 +88,17 @@ These are the "type hops" and semantic changes the maintainer flagged.
    takes `&Bms` everywhere (server, web app, mock).
 5. **Charging-plan notifications are wired.** The SSE stream carries raw
    `Notification`s (no webserver relay — the endpoint subscribes to the shared
-   notification channel directly), and `evse.rs` (`set_charging_plan`)
-   broadcasts
+   notification channel directly), and `evse.rs` (`compute_charging_plan` and
+   `set_charging_schedule`) broadcasts
    `Notification::ChargingPlan(AppliedChargingPlan)` — the requested plan plus
-   the schedule computed by the EVSE (`ChargingSchedule::try_from_charging_plan`, same shared
-   math as previews); a plan-less / non-computable state is sent as
-   `{ plan: Unlimited, periods: [] }`. The EVSE applies the default plan on its
+   the schedule computed by the EVSE (`ChargingSchedule::try_from_charging_plan`,
+   using the same shared math as previews). A failed schedule computation is
+   replaced by `{ plan: Blocking, periods: [] }`. Applying `Unlimited` clears
+   the CP profile instead of sending an empty `SetChargingProfile`. Profiles
+   are cleared outside transactions and applied when a transaction starts,
+   because this CP may not emit sampled MeterValues with a profile already
+   installed. The Blocking-at-transaction-start case is still being monitored
+   for that CP behavior. The EVSE applies the default plan on its
    own on every Finishing → Available transition (notifying
    `{ Blocking, [] }` — the CP forgets its profile on EV disconnect, and this
    keeps a fresh plug-in from starting an unmanaged session), and
@@ -100,6 +107,7 @@ These are the "type hops" and semantic changes the maintainer flagged.
    consumers all update from that single
    event; the plan's target SoC *is* the BMS target (Deadline/Asap set it,
    every other plan clears it — no separate `BmsUpdate` on the plan path).
+   Combining `Unlimited` with a SoC target is not supported yet.
    `web_model::StreamEvent` was dropped with the relay. **Breaking for the
    unix socket notification consumers:** the shared variant `NoLimit` is now
    `Unlimited` (the JSON wire
@@ -155,8 +163,7 @@ that both the server (rlib) and the wasm frontend (cdylib) compile against;
   Unlimited; the last two hide all option fields), and applying over an
   active Deadline/Asap plan asks for confirmation.
 - `MeterValueSelection` is **relocated** from `src/measurements.rs` into
-  `common_model`; `measurements.rs` keeps its `MeterValueObserver`
-  consolidation logic and all tests, importing the type directly. The
+  `common_model`. `measurements.rs` imports the type directly. The
   `From<&ocpp_rs MeterValue>` impl lives in `common_model` behind the
   `server` feature. `DpmSelection` (the mains counter sample) lives
   there too, next to the `Metrics` enum that wraps both sample types.
@@ -309,8 +316,12 @@ The hand-rolled plotter supports one or two metric sources per chart:
   sources carry their own device clock) and redraw event-driven when not
   zoomed (there is **no periodic tick** in the app). The auto-enable rule
   ("metric with no data in the window is hidden") runs on every live plot sync
-  but never touches a metric the user explicitly toggled. The status tiles read
-  the newest `MeterValues` sample only.
+  but never touches a metric the user explicitly toggled. The three status
+  tiles — Power, Session energy and CP temperature — share one row on phone
+  and desktop layouts. Power and temperature read the newest `MeterValues`
+  sample, while Session energy comes from the BMS. Voltage remains available
+  in the plots rather than as a status tile. The plots retain the individual
+  field samples rather than borrowing values from adjacent timestamps.
 
 ## Frontend update protocol (current)
 

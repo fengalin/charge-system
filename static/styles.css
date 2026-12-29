@@ -202,17 +202,26 @@ main { padding: 16px; padding-bottom: 32px; touch-action: pan-y; }
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
   margin-top: 14px;
 }
 .tile {
+  min-width: 0;
   background: var(--panel2);
   border-radius: 10px;
-  padding: 10px 12px;
+  padding: 10px clamp(8px, 2.8vw, 12px);
 }
-.tile-v { font-size: 20px; font-weight: 600; }
-.tile-l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.tile-v {
+  font-size: clamp(14px, 4vw, 20px);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tile-l {
+  font-size: clamp(10px, 2.8vw, 12px);
+  color: var(--muted);
+  margin-top: 2px;
+}
 
 .kv { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 15px; }
 .kv span { color: var(--muted); }
@@ -394,7 +403,7 @@ main { padding: 16px; padding-bottom: 32px; touch-action: pan-y; }
   .tabs-row { display: flex; }
   #tabs { top: auto; position: static; }
   #topbar { position: static; }
-  .tiles { grid-template-columns: repeat(4, 1fr); }
+  .tiles { gap: 10px; }
   .chart-box { height: 32vh; }
 }
 

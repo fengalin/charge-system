@@ -152,11 +152,10 @@ impl Evse {
     }
 
     // FIXME error out / rollback if the charging profile is not accepted
-    /// Installs a plan whose schedule is already computed: persists it, queues
-    /// the `SetChargingProfile`, and notifies clients of the applied plan + its
-    /// computed schedule. The caller inactivated the previous schedule and
-    /// mirrored the BMS target (the Deadline/Asap variants carry it in the
-    /// notification, so no BmsUpdate is needed here).
+    /// Persists the computed schedule and broadcasts the resulting plan.
+    ///
+    /// Queues `ClearChargingProfile` for `Unlimited`. Other plans are queued only
+    /// for `Preparing`, `Charging`, `SuspendedEvse`, and `SuspendedEv` statuses.
     fn set_charging_schedule(&mut self) {
         Database::get()
             .insert_charging_schedule(&mut self.charging_schedule)
@@ -463,6 +462,8 @@ impl Evse {
         if let Err(err) = self.charging_schedule.refresh(&self.bms) {
             error!(%err, "error refreshing charging schedule");
         }
+        // Apply the profile only now: this CP may not produce sampled MeterValues
+        // when a profile is already installed.
         self.set_charging_schedule();
     }
 
@@ -666,7 +667,11 @@ impl Evse {
             // FIXME implement an optional intermediate SoC target for multi-period scheds
             let remain_sched = self.charging_schedule.remaining(ts, &self.bms);
             if remain_sched.is_some_and(|rem| rem.energy as f32 > self.bms.capacity() / 100.0) {
-                info!(tid = %cs.transaction_id(), % soc_progress, "## Stopping session");
+                info!(
+                    tid = %cs.transaction_id(),
+                    % soc_progress,
+                    "## SoC target reached, applying blocking plan"
+                );
 
                 cs.set_state(ChargingSessionState::SoCTargetReached);
                 self.charging_schedule = ChargingSchedule::new_blocking_active();
