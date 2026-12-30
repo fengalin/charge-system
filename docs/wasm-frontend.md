@@ -297,9 +297,12 @@ The hand-rolled plotter supports one or two metric sources per chart:
   fills only on single-series charts — stacked translucent fills of two
   overlapping series just muddy the chart. When present, fills are drawn
   first and lines on top, so a fill never washes over another series' line.
-- Shared zoom uses a horizontal drag starting on a plot. Quick taps still
-  scrub. Movement updates only a selection overlay, and release applies the
-  range once. Drags starting outside plots keep their tab-switch behavior.
+- Shared zoom uses a horizontal drag starting above the time-axis scrub strip.
+  The axis and everything below it, plus a 16 CSS px margin above the axis,
+  move the sample tooltip instead. Quick taps above the strip still scrub.
+  The press location selects the gesture for its whole duration. Movement
+  updates only a selection overlay, and release applies the range once. Drags
+  starting outside plots keep their tab-switch behavior.
   Vertical touch movement still scrolls or cancels the gesture. The Live button
   resets to the latest state with one normal sync. All plots share one
   transient range and metric-plus-status snapshot, which is not persisted.
