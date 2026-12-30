@@ -22,10 +22,11 @@
 //! there is no periodic tick). Canvas backing stores are scaled by
 //! `devicePixelRatio` for crisp lines.
 //!
-//! A shared drag-to-zoom gesture covers every plot and reuses a frozen metric
-//! and status snapshot while SSE updates continue in the background. Reset
-//! restores the live view without a request. Drags starting outside plots
-//! retain horizontal tab swipes.
+//! A shared drag-to-zoom gesture covers every plot above the time-axis scrub
+//! strip and reuses a frozen metric and status snapshot while SSE updates
+//! continue in the background. Horizontal drags in the strip move the tooltip
+//! instead. Reset restores the live view without a request. Drags starting
+//! outside plots retain horizontal tab swipes.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -75,6 +76,8 @@ const DOT_GAP_WINDOW_DIVISOR: i64 = 10;
 const DOT_RADIUS: f64 = 2.0;
 const ZOOM_MIN_SPAN_PX: f64 = 16.0;
 const ZOOM_DOMINANCE: f64 = 1.5;
+/// Height above the time axis that belongs to the tooltip scrub strip.
+const SCRUB_AXIS_MARGIN_PX: f64 = 16.0;
 /// Fractional y headroom added on both ends of the data range.
 const Y_HEADROOM: f64 = 0.08;
 
@@ -233,6 +236,19 @@ struct Press {
     x: f64,
     y: f64,
     scale: ChartScale,
+}
+
+impl Press {
+    /// Returns whether the movement from this press starts a zoom selection.
+    ///
+    /// The time axis and the scrub margin above it always move the tooltip instead.
+    fn is_zoom_drag(&self, x: f64, y: f64) -> bool {
+        let dx = x - self.x;
+        let dy = y - self.y;
+        self.y < self.scale.plot_b - SCRUB_AXIS_MARGIN_PX
+            && dx.abs() >= ZOOM_MIN_SPAN_PX
+            && dx.abs() > dy.abs() * ZOOM_DOMINANCE
+    }
 }
 
 /// Metric samples and the status history needed to interpret their cadence.
@@ -676,8 +692,9 @@ impl Chart {
 
     /// Handles pointer scrubbing and drag-to-zoom on the chart.
     ///
-    /// Quick taps scrub and pin touch tooltips. Horizontal drags select a
-    /// shared zoom span. Vertical page scrolling stays native
+    /// Quick taps scrub and pin touch tooltips. Horizontal drags above the
+    /// time-axis scrub strip select a shared zoom span. Drags in the strip move
+    /// the tooltip instead. Vertical page scrolling stays native
     /// (`touch-action: pan-y`).
     fn attach_pointer_events(&mut self) {
         // `setPointerCapture`/`releasePointerCapture` are plain methods on
@@ -818,9 +835,7 @@ impl Chart {
             refresh_selection_overlay(&key);
             return;
         }
-        let dx = x - press.x;
-        let dy = y - press.y;
-        if dx.abs() >= ZOOM_MIN_SPAN_PX && dx.abs() > dy.abs() * ZOOM_DOMINANCE {
+        if press.is_zoom_drag(x, y) {
             e.prevent_default();
             begin_selection(&key, press, x);
             return;
@@ -1823,7 +1838,7 @@ fn sparse_dot_indices(points: &[(i64, f64)], window: i64) -> Vec<usize> {
 mod tests {
     use super::*;
     use charge_system_common_model::{DpmSelection, MeterValueSelection, Ts};
-    use web_sys::Element;
+    use web_sys::{Element, PointerEventInit};
 
     struct BrowserFixture;
 
@@ -1851,6 +1866,44 @@ mod tests {
                 host.remove();
             }
             state::with_state(|s| *s = state::ClientState::default());
+        }
+
+        fn chart_with_samples() -> HtmlCanvasElement {
+            state::with_state(|s| {
+                s.power = true;
+                s.energy = false;
+                s.voltage = false;
+                s.temp = false;
+                s.user_toggled = state::METRIC_KEYS.to_vec();
+                s.window = 60 * MINUTE_MS;
+                s.metrics = (0..20).map(|i| sample(i * MINUTE_MS)).collect();
+            });
+            let mut chart = Chart::new(metric("power"));
+            chart.dpr = 1.0;
+            chart.css_w = 400.0;
+            chart.css_h = 200.0;
+            chart.size_canvas();
+            let canvas = chart.canvas.clone();
+            with_charts(|charts| {
+                charts.insert("power".to_string(), chart);
+            });
+            sync();
+            canvas
+        }
+
+        fn touch(canvas: &HtmlCanvasElement, kind: &str, id: i32, x: f64, y: f64) {
+            let rect = canvas.get_bounding_client_rect();
+            let init = PointerEventInit::new();
+            init.set_bubbles(true);
+            init.set_cancelable(true);
+            init.set_pointer_id(id);
+            init.set_pointer_type("touch");
+            init.set_client_x((rect.left() + x).round() as i32);
+            init.set_client_y((rect.top() + y).round() as i32);
+            let event = PointerEvent::new_with_event_init_dict(kind, &init).expect("pointer event");
+            canvas
+                .dispatch_event(&event)
+                .expect("dispatch pointer event");
         }
     }
 
@@ -1971,6 +2024,43 @@ mod tests {
         };
         let selection = Selection::new("power".to_string(), press, 80.0, SampleSnapshot::default());
         assert_eq!(selection.range(), None);
+    }
+
+    #[test]
+    fn time_axis_strip_moves_the_tooltip_instead_of_zooming() {
+        let scale = ChartScale {
+            xmin: 0,
+            xmax: 1_000,
+            plot_l: 0.0,
+            plot_r: 100.0,
+            plot_t: 10.0,
+            plot_b: 110.0,
+            overlay_x: 5.0,
+            overlay_y: 6.0,
+        };
+        let press = |y| Press {
+            id: 7,
+            x: 20.0,
+            y,
+            scale,
+        };
+
+        let above = press(scale.plot_b - SCRUB_AXIS_MARGIN_PX - 1.0);
+        assert!(!above.is_zoom_drag(above.x, above.y));
+        assert!(above.is_zoom_drag(above.x + ZOOM_MIN_SPAN_PX, above.y));
+        assert!(!above.is_zoom_drag(above.x + ZOOM_MIN_SPAN_PX, above.y + ZOOM_MIN_SPAN_PX));
+
+        for y in [
+            scale.plot_b - SCRUB_AXIS_MARGIN_PX,
+            scale.plot_b,
+            scale.plot_b + PAD_B,
+        ] {
+            let in_strip = press(y);
+            assert!(!in_strip.is_zoom_drag(in_strip.x + 100.0, y));
+        }
+
+        let in_strip = press(scale.plot_b);
+        assert!(!in_strip.is_zoom_drag(in_strip.x + 100.0, scale.plot_t));
     }
 
     #[test]
@@ -2631,6 +2721,74 @@ mod tests {
         render(&mut chart, &[false, false, true, false]);
         let connected_dot = pixel(&chart, dot_x, dot_y);
         assert!(isolated_dot[3] > connected_dot[3]);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn touch_gestures_respect_the_time_axis_scrub_strip() {
+        let _fixture = BrowserFixture::new();
+        let canvas = BrowserFixture::chart_with_samples();
+        let geometry = || {
+            with_charts_ref(|charts| {
+                let chart = charts.get("power").expect("power chart");
+                let scale = chart.scale();
+                let from_x = x_of_t(
+                    scale.plot_l,
+                    scale.plot_r,
+                    scale.xmin,
+                    scale.xmax,
+                    5 * MINUTE_MS,
+                );
+                let to_x = x_of_t(
+                    scale.plot_l,
+                    scale.plot_r,
+                    scale.xmin,
+                    scale.xmax,
+                    15 * MINUTE_MS,
+                );
+                (scale, from_x, to_x)
+            })
+        };
+        let tip_is_open = || {
+            with_charts_ref(|charts| {
+                let chart = charts.get("power").expect("power chart");
+                !chart.tip.class_list().contains("hidden") && chart.tip_px >= 0.0
+            })
+        };
+        let tip_x = || with_charts_ref(|charts| charts.get("power").expect("power chart").tip_px);
+
+        let (scale, from_x, to_x) = geometry();
+        let above_y = scale.plot_t + 20.0;
+        BrowserFixture::touch(&canvas, "pointerdown", 1, from_x, above_y);
+        assert!(tip_is_open());
+        BrowserFixture::touch(&canvas, "pointerup", 1, from_x, above_y);
+        assert!(!zoom_active());
+        assert!(tip_is_open());
+
+        Chart::hide_tip("power");
+        BrowserFixture::touch(&canvas, "pointerdown", 2, from_x, above_y);
+        BrowserFixture::touch(&canvas, "pointermove", 2, to_x, above_y);
+        assert!(selection_active());
+        assert!(!tip_is_open());
+        BrowserFixture::touch(&canvas, "pointerup", 2, to_x, above_y);
+        assert!(has_active_zoom());
+        assert!(!selection_active());
+
+        reset_zoom();
+        let (scale, from_x, to_x) = geometry();
+        for (id, y) in [
+            (3, scale.plot_b - SCRUB_AXIS_MARGIN_PX + 1.0),
+            (4, scale.plot_b + 5.0),
+        ] {
+            Chart::hide_tip("power");
+            BrowserFixture::touch(&canvas, "pointerdown", id, from_x, y);
+            BrowserFixture::touch(&canvas, "pointermove", id, to_x, y);
+            assert!(!zoom_active());
+            assert!(tip_is_open());
+            assert!((tip_x() - to_x).abs() < 0.01);
+            BrowserFixture::touch(&canvas, "pointerup", id, to_x, y);
+            assert!(!has_active_zoom());
+            assert!(tip_is_open());
+        }
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
